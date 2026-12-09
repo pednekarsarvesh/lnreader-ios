@@ -1,0 +1,971 @@
+import { act, renderHook, waitFor } from '@testing-library/react-native';
+import useChapter from '../useChapter';
+import NativeFile from '@modules/native-file';
+import NativeVolumeButtonListener from '@modules/native-volume-button-listener';
+
+const mockUseNovelActions = jest.fn();
+const mockUseChapterGeneralSettings = jest.fn();
+const mockUseLibrarySettings = jest.fn();
+const mockUseAppSettings = jest.fn();
+const mockUseTracker = jest.fn();
+const mockUseTrackedNovel = jest.fn();
+const mockUseFullscreenMode = jest.fn();
+
+const mockGetDbChapter = jest.fn();
+const mockGetChapterCount = jest.fn();
+const mockGetNextChapter = jest.fn();
+const mockGetPrevChapter = jest.fn();
+const mockInsertChapters = jest.fn();
+const mockInsertHistory = jest.fn();
+const mockFetchChapter = jest.fn();
+const mockFetchPage = jest.fn();
+const mockSanitizeChapterText = jest.fn();
+const mockParseChapterNumber = jest.fn();
+
+const mockUseNovelValue = jest.fn();
+
+jest.mock('@screens/novel/NovelContext', () => ({
+  useNovelActions: () => mockUseNovelActions(),
+  useNovelValue: (key: string) => mockUseNovelValue(key),
+}));
+
+jest.mock('@hooks/persisted', () => ({
+  useChapterGeneralSettings: () => mockUseChapterGeneralSettings(),
+  useLibrarySettings: () => mockUseLibrarySettings(),
+  useAppSettings: () => mockUseAppSettings(),
+  useTracker: () => mockUseTracker(),
+  useTrackedNovel: (...args: unknown[]) => mockUseTrackedNovel(...args),
+}));
+
+jest.mock('@hooks', () => ({
+  useFullscreenMode: () => mockUseFullscreenMode(),
+}));
+
+let mockIsFocused = true;
+jest.mock('@react-navigation/native', () => ({
+  useIsFocused: () => mockIsFocused,
+}));
+
+jest.mock('@database/queries/ChapterQueries', () => ({
+  getChapter: (...args: unknown[]) => mockGetDbChapter(...args),
+  getChapterCount: (...args: unknown[]) => mockGetChapterCount(...args),
+  getNextChapter: (...args: unknown[]) => mockGetNextChapter(...args),
+  getPrevChapter: (...args: unknown[]) => mockGetPrevChapter(...args),
+  insertChapters: (...args: unknown[]) => mockInsertChapters(...args),
+}));
+
+jest.mock('@database/queries/HistoryQueries', () => ({
+  insertHistory: (...args: unknown[]) => mockInsertHistory(...args),
+}));
+
+jest.mock('@services/plugin/fetch', () => ({
+  fetchChapter: (...args: unknown[]) => mockFetchChapter(...args),
+  fetchPage: (...args: unknown[]) => mockFetchPage(...args),
+}));
+
+jest.mock('../../utils/sanitizeChapterText', () => ({
+  sanitizeChapterText: (...args: unknown[]) => mockSanitizeChapterText(...args),
+}));
+
+jest.mock('@utils/parseChapterNumber', () => ({
+  parseChapterNumber: (...args: unknown[]) => mockParseChapterNumber(...args),
+}));
+
+jest.mock('expo-speech', () => ({
+  stop: jest.fn(),
+}));
+
+const makeChapter = (id: number, page = '1') => ({
+  id,
+  novelId: 7,
+  name: `Chapter ${id}`,
+  path: `/chapter/${id}`,
+  page,
+  position: id,
+  unread: true,
+  isDownloaded: false,
+  bookmark: false,
+  progress: 0,
+  releaseTime: '2026-01-01',
+  updatedTime: '2026-01-01',
+  readTime: '2026-01-01',
+  timeSpent: 0,
+});
+
+const makeNovel = () => ({
+  id: 7,
+  pluginId: 'plugin.reader',
+  path: '/novel/test',
+  name: 'Novel Test',
+  totalPages: 3,
+  inLibrary: true,
+});
+
+const createDeferred = <T>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+
+  return { promise, resolve, reject };
+};
+
+const createStore = (
+  cacheSeed: Record<number, string | Promise<string>> = {},
+) => {
+  const cache = new Map<number, string | Promise<string>>(
+    Object.entries(cacheSeed).map(([k, v]) => [Number(k), v]),
+  );
+  const chapterTextCache = {
+    read: jest.fn((chapterId: number) => cache.get(chapterId)),
+    write: jest.fn((chapterId: number, value: string | Promise<string>) => {
+      cache.set(chapterId, value);
+    }),
+    remove: jest.fn((chapterId: number) => {
+      cache.delete(chapterId);
+    }),
+    clear: jest.fn(() => cache.clear()),
+  };
+  const state = {
+    markChapterRead: jest.fn(),
+    updateChapterProgress: jest.fn(),
+    chapterTextCache,
+    setLastRead: jest.fn(),
+    increaseTimeSpent: jest.fn(),
+  };
+
+  return {
+    getState: () => state,
+    subscribe: jest.fn(() => () => {}),
+    state,
+    chapterTextCache,
+  };
+};
+
+describe('useChapter', () => {
+  const initialChapter = makeChapter(1, '1');
+  const nextChapter = makeChapter(2, '1');
+  const novel = makeNovel();
+
+  /**
+   * The hook keeps `hidden` separate from the rest so the reader chrome can
+   * toggle without invalidating the chapter context; flattening both keeps the
+   * assertions below focused on behaviour.
+   */
+  const useFlatChapter = (chapter: ReturnType<typeof makeChapter>) => {
+    const { hidden, chapterContext } = useChapter(
+      { current: null },
+      chapter,
+      novel,
+    );
+
+    return { hidden, ...chapterContext };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockIsFocused = true;
+    (NativeFile.exists as jest.Mock).mockReturnValue(false);
+    // The native module rejects when the chapter is not downloaded.
+    (NativeFile.readFile as jest.Mock).mockRejectedValue(
+      new Error('File not found'),
+    );
+
+    mockUseChapterGeneralSettings.mockReturnValue({
+      autoScroll: false,
+      autoScrollInterval: 1,
+      autoScrollOffset: 100,
+      useVolumeButtons: false,
+      volumeButtonsOffset: 100,
+      pageReader: false,
+      invertVolumeButtons: false,
+      pageReaderDisableAnimation: false,
+    });
+    mockUseLibrarySettings.mockReturnValue({ incognitoMode: false });
+    mockUseAppSettings.mockReturnValue({
+      timeTrackingEnabled: true,
+      inactivityTimeoutMs: 60000,
+    });
+    mockUseTracker.mockReturnValue({ tracker: { id: 'tracker' } });
+    mockUseTrackedNovel.mockReturnValue({
+      trackedNovel: { progress: 1 },
+      updateAllTrackedNovels: jest.fn(),
+    });
+    mockUseFullscreenMode.mockReturnValue({
+      setImmersiveMode: jest.fn(),
+      showStatusAndNavBar: jest.fn(),
+    });
+
+    mockGetDbChapter.mockResolvedValue(initialChapter);
+    mockGetChapterCount.mockResolvedValue(1);
+    mockGetNextChapter.mockResolvedValue(undefined);
+    mockGetPrevChapter.mockResolvedValue(undefined);
+    mockInsertChapters.mockResolvedValue(undefined);
+    mockInsertHistory.mockResolvedValue(undefined);
+    mockFetchChapter.mockResolvedValue('chapter body');
+    mockFetchPage.mockResolvedValue({ chapters: [] });
+    mockSanitizeChapterText.mockImplementation(
+      (
+        _pluginId: string,
+        _novelName: string,
+        _chapterName: string,
+        text: string,
+      ) => `SANITIZED:${text}`,
+    );
+    mockParseChapterNumber.mockReturnValue(5);
+  });
+
+  it('uses chapterTextCache on initial load and avoids duplicate fetch for cached chapter text', async () => {
+    const store = createStore({ [initialChapter.id]: 'cached chapter body' });
+    mockUseNovelActions.mockReturnValue(store.state);
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(mockFetchChapter).not.toHaveBeenCalled();
+    // Cached entries are already sanitized, so they are rendered as they are.
+    expect(result.current.chapterText).toBe('cached chapter body');
+    expect(mockSanitizeChapterText).not.toHaveBeenCalled();
+    expect(store.chapterTextCache.write).not.toHaveBeenCalledWith(
+      initialChapter.id,
+      expect.anything(),
+    );
+  });
+
+  it('renders a downloaded chapter from storage without touching the network', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    (NativeFile.readFile as jest.Mock).mockResolvedValue('downloaded body');
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.chapterText).toBe('SANITIZED:downloaded body');
+    expect(mockFetchChapter).not.toHaveBeenCalled();
+    // A single native call doubles as the existence check.
+    expect(NativeFile.readFile).toHaveBeenCalledTimes(1);
+    expect(NativeFile.exists).not.toHaveBeenCalled();
+  });
+
+  it('renders the chapter before its adjacent chapters are resolved', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    (NativeFile.readFile as jest.Mock).mockResolvedValue('downloaded body');
+
+    const deferredNextChapter = createDeferred<unknown>();
+    mockGetNextChapter.mockReturnValue(deferredNextChapter.promise);
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    // The neighbouring chapter lookups must not gate the first render.
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.chapterText).toBe('SANITIZED:downloaded body');
+    expect(result.current.nextChapter).toBeUndefined();
+
+    await act(async () => {
+      deferredNextChapter.resolve(nextChapter);
+      await deferredNextChapter.promise;
+    });
+
+    await waitFor(() =>
+      expect(result.current.nextChapter).toEqual(nextChapter),
+    );
+  });
+
+  it('hydrates the initial chapter from the database before rendering reader progress', async () => {
+    const store = createStore({ [initialChapter.id]: 'cached chapter body' });
+    const hydratedChapter = { ...initialChapter, progress: 56 };
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockGetDbChapter.mockResolvedValue(hydratedChapter);
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.chapter.progress).toBe(56);
+  });
+
+  it('uses database progress as the source of truth on initial open', async () => {
+    const routeChapter = { ...initialChapter, progress: 72 };
+    const dbChapter = { ...initialChapter, progress: 12 };
+    const store = createStore({ [initialChapter.id]: 'cached chapter body' });
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockGetDbChapter.mockResolvedValue(dbChapter);
+
+    const { result } = renderHook(() => useFlatChapter(routeChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.chapter.progress).toBe(12);
+  });
+
+  it('updates chapter progress, caps at 100, and marks chapter read/tracker progress near completion', async () => {
+    const store = createStore();
+    const updateAllTrackedNovels = jest.fn();
+    mockUseTrackedNovel.mockReturnValue({
+      trackedNovel: { progress: 2 },
+      updateAllTrackedNovels,
+    });
+    mockUseNovelActions.mockReturnValue(store.state);
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => {
+      result.current.saveProgress(40);
+      result.current.saveProgress(130);
+    });
+
+    expect(store.state.updateChapterProgress).toHaveBeenNthCalledWith(
+      1,
+      initialChapter.id,
+      40,
+    );
+    expect(store.state.updateChapterProgress).toHaveBeenNthCalledWith(
+      2,
+      initialChapter.id,
+      100,
+    );
+    expect(store.state.markChapterRead).toHaveBeenCalledTimes(1);
+    expect(store.state.markChapterRead).toHaveBeenCalledWith(initialChapter.id);
+    expect(mockParseChapterNumber).toHaveBeenCalledWith(
+      novel.name,
+      initialChapter.name,
+    );
+    expect(updateAllTrackedNovels).toHaveBeenCalledWith({ progress: 5 });
+  });
+
+  it('sets error and drops the failed load from the cache so a retry refetches', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockFetchChapter.mockRejectedValueOnce(new Error('network failed'));
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.error).toBe('network failed'));
+    expect(result.current.loading).toBe(false);
+    expect(result.current.chapterText).toBe('');
+    expect(store.chapterTextCache.read(initialChapter.id)).toBeUndefined();
+
+    mockFetchChapter.mockResolvedValue('recovered body');
+    await act(async () => {
+      result.current.refetch();
+    });
+
+    await waitFor(() =>
+      expect(result.current.chapterText).toBe('SANITIZED:recovered body'),
+    );
+  });
+
+  it('drops an empty chapter from the cache so a refresh refetches', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockFetchChapter.mockResolvedValueOnce('   ');
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.chapterText).toBe('SANITIZED:   ');
+    expect(store.chapterTextCache.read(initialChapter.id)).toBeUndefined();
+
+    mockFetchChapter.mockResolvedValue('recovered body');
+    await act(async () => {
+      result.current.refetch();
+    });
+
+    await waitFor(() =>
+      expect(result.current.chapterText).toBe('SANITIZED:recovered body'),
+    );
+    expect(mockFetchChapter).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses prefetched promise cache to avoid duplicate concurrent fetches for same chapter', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+
+    const deferredNext = createDeferred<string>();
+
+    mockGetNextChapter.mockImplementation(
+      async (_novelId: number, position: number) =>
+        position === initialChapter.position ? nextChapter : undefined,
+    );
+    mockFetchChapter.mockImplementation(
+      async (_pluginId: string, path: string) => {
+        if (path === nextChapter.path) {
+          return deferredNext.promise;
+        }
+
+        return 'initial body';
+      },
+    );
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    // The next chapter is prefetched once the current one is on screen.
+    await waitFor(() =>
+      expect(
+        mockFetchChapter.mock.calls.filter(
+          ([, path]) => path === nextChapter.path,
+        ),
+      ).toHaveLength(1),
+    );
+
+    const navPromise = result.current.getChapter(nextChapter);
+
+    expect(
+      mockFetchChapter.mock.calls.filter(
+        ([, path]) => path === nextChapter.path,
+      ),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      deferredNext.resolve('next body');
+      await navPromise;
+    });
+
+    expect(result.current.chapter.id).toBe(nextChapter.id);
+    expect(result.current.chapterText).toBe('SANITIZED:next body');
+  });
+
+  it('does not publish a chapter when a pending navigation is cancelled', async () => {
+    const store = createStore();
+    const deferredNext = createDeferred<string>();
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockGetNextChapter.mockImplementation(
+      async (_novelId: number, position: number) =>
+        position === initialChapter.position ? nextChapter : undefined,
+    );
+    mockFetchChapter.mockImplementation(
+      async (_pluginId: string, path: string) =>
+        path === nextChapter.path ? deferredNext.promise : 'initial body',
+    );
+
+    const { result } = renderHook(() => useFlatChapter(initialChapter));
+    await waitFor(() =>
+      expect(result.current.nextChapter).toEqual(nextChapter),
+    );
+
+    let active = true;
+    const navigation = result.current.navigateChapter('NEXT', () => active);
+    active = false;
+
+    await act(async () => {
+      deferredNext.resolve('next body');
+      await navigation;
+    });
+
+    expect(result.current.chapter.id).toBe(initialChapter.id);
+    expect(result.current.chapterText).toBe('SANITIZED:initial body');
+  });
+
+  describe('infinite scrolling', () => {
+    const thirdChapter = makeChapter(3, '1');
+
+    beforeEach(() => {
+      const following: Record<number, ReturnType<typeof makeChapter>> = {
+        [initialChapter.position]: nextChapter,
+        [nextChapter.position]: thirdChapter,
+      };
+      mockGetNextChapter.mockImplementation(
+        async (_novelId: number, position: number) => following[position],
+      );
+      mockFetchChapter.mockImplementation(
+        async (_pluginId: string, path: string) => `body of ${path}`,
+      );
+    });
+
+    it('appends the following chapters and makes them current without rebuilding the document', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await expect(
+        result.current.loadChapterAfter(initialChapter.id),
+      ).resolves.toEqual({
+        chapter: nextChapter,
+        html: `SANITIZED:body of ${nextChapter.path}`,
+      });
+
+      act(() => result.current.activateChapter(nextChapter.id));
+
+      expect(result.current.chapter).toEqual(nextChapter);
+      expect(result.current.documentChapter).toEqual(initialChapter);
+      expect(result.current.chapterText).toBe(
+        `SANITIZED:body of ${initialChapter.path}`,
+      );
+      // The header and footer navigation follow the chapter being read.
+      await waitFor(() =>
+        expect(result.current.nextChapter).toEqual(thirdChapter),
+      );
+
+      await expect(
+        result.current.loadChapterAfter(nextChapter.id),
+      ).resolves.toMatchObject({ chapter: thirdChapter });
+      await expect(
+        result.current.loadChapterAfter(thirdChapter.id),
+      ).resolves.toBeNull();
+    });
+
+    it('rebuilds the document from the chapter being read at its live progress', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.getRebuildTarget()).toEqual({
+        chapter: initialChapter,
+        html: `SANITIZED:body of ${initialChapter.path}`,
+      });
+
+      await act(async () => {
+        await result.current.loadChapterAfter(initialChapter.id);
+      });
+      act(() => {
+        result.current.saveProgress(100, initialChapter.id);
+        result.current.activateChapter(nextChapter.id);
+        result.current.saveProgress(40, nextChapter.id);
+      });
+
+      expect(result.current.getRebuildTarget()).toEqual({
+        chapter: { ...nextChapter, progress: 40 },
+        html: `SANITIZED:body of ${nextChapter.path}`,
+      });
+    });
+
+    it('rebuilds at the latest position after scrolling back', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      await act(async () => {
+        await result.current.loadChapterAfter(initialChapter.id);
+      });
+      act(() => {
+        result.current.activateChapter(nextChapter.id);
+        result.current.saveProgress(80, nextChapter.id);
+        result.current.saveProgress(30, nextChapter.id);
+      });
+
+      expect(result.current.getRebuildTarget()?.chapter.progress).toBe(30);
+    });
+
+    it('keeps the position for rebuilds in incognito mode without saving it', async () => {
+      mockUseLibrarySettings.mockReturnValue({ incognitoMode: true });
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      await act(async () => {
+        await result.current.loadChapterAfter(initialChapter.id);
+      });
+      act(() => {
+        result.current.saveProgress(100, initialChapter.id);
+        result.current.activateChapter(nextChapter.id);
+        result.current.saveProgress(40, nextChapter.id);
+      });
+
+      expect(result.current.getRebuildTarget()?.chapter).toEqual({
+        ...nextChapter,
+        progress: 40,
+      });
+      expect(store.state.updateChapterProgress).not.toHaveBeenCalled();
+      expect(store.state.markChapterRead).not.toHaveBeenCalled();
+    });
+
+    it('pulls in the next source page when the last loaded chapter ends its page', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+      const nextPageChapter = makeChapter(4, '2');
+      mockGetNextChapter.mockResolvedValue(undefined);
+      mockGetChapterCount.mockResolvedValue(0);
+      mockFetchPage.mockImplementation(async () => {
+        mockGetNextChapter.mockResolvedValue(nextPageChapter);
+        return { chapters: [{ name: nextPageChapter.name }] };
+      });
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await expect(
+        result.current.loadChapterAfter(initialChapter.id),
+      ).resolves.toMatchObject({ chapter: nextPageChapter });
+      expect(mockFetchPage).toHaveBeenCalledWith(
+        novel.pluginId,
+        novel.path,
+        '2',
+      );
+    });
+
+    it('rejects when the next source page cannot be fetched so the reader can offer a retry', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+      mockGetNextChapter.mockResolvedValue(undefined);
+      mockGetChapterCount.mockResolvedValue(0);
+      mockFetchPage.mockRejectedValue(new Error('offline'));
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      await expect(
+        result.current.loadChapterAfter(initialChapter.id),
+      ).rejects.toThrow('offline');
+      expect(mockInsertChapters).not.toHaveBeenCalled();
+    });
+
+    it('drops progress the page reports for a chapter navigated away from', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() =>
+        expect(result.current.nextChapter).toEqual(nextChapter),
+      );
+      await act(async () => {
+        await result.current.navigateChapter('NEXT');
+      });
+      expect(result.current.documentChapter).toEqual(nextChapter);
+
+      act(() => {
+        // The page outlives a chapter, so a late save of the previous one can
+        // still arrive after the next one was swapped in.
+        result.current.saveProgress(90, initialChapter.id);
+        result.current.saveProgress(20, nextChapter.id);
+      });
+
+      expect(store.state.updateChapterProgress).not.toHaveBeenCalledWith(
+        initialChapter.id,
+        90,
+      );
+      expect(store.state.updateChapterProgress).toHaveBeenCalledWith(
+        nextChapter.id,
+        20,
+      );
+    });
+
+    it('saves progress and marks read the chapter the reader reports, not the current one', async () => {
+      const store = createStore();
+      mockUseNovelActions.mockReturnValue(store.state);
+
+      const { result } = renderHook(() => useFlatChapter(initialChapter));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      await act(async () => {
+        await result.current.loadChapterAfter(initialChapter.id);
+      });
+
+      act(() => {
+        result.current.saveProgress(100, nextChapter.id);
+        // A late report from a document that has since been replaced.
+        result.current.saveProgress(100, 99);
+        result.current.activateChapter(99);
+      });
+
+      expect(store.state.updateChapterProgress).toHaveBeenCalledTimes(1);
+      expect(store.state.updateChapterProgress).toHaveBeenCalledWith(
+        nextChapter.id,
+        100,
+      );
+      expect(store.state.markChapterRead).toHaveBeenCalledWith(nextChapter.id);
+      expect(mockParseChapterNumber).toHaveBeenCalledWith(
+        novel.name,
+        nextChapter.name,
+      );
+      expect(result.current.chapter).toEqual(initialChapter);
+    });
+  });
+
+  it('handles volume and Page Up/Down keys in scrolling mode and respects invertVolumeButtons', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    const mockInjectJavaScript = jest.fn();
+
+    const { result, rerender } = renderHook(() =>
+      useChapter(
+        { current: { injectJavaScript: mockInjectJavaScript } as any },
+        initialChapter,
+        novel,
+      ),
+    );
+
+    await waitFor(() =>
+      expect(result.current.chapterContext.loading).toBe(false),
+    );
+
+    const volumeUpCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'VolumeUp');
+    const volumeDownCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'VolumeDown');
+    const pageUpCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'PageUp');
+    const pageDownCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'PageDown');
+
+    expect(volumeUpCall).toBeDefined();
+    expect(volumeDownCall).toBeDefined();
+    expect(pageUpCall).toBeDefined();
+    expect(pageDownCall).toBeDefined();
+
+    // Default scroll mode: VolumeUp scrolls up (-100), VolumeDown scrolls down (+100)
+    volumeUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: -100,'),
+    );
+    expect(mockInjectJavaScript).not.toHaveBeenLastCalledWith(
+      expect.stringContaining('pageReader.movePage'),
+    );
+
+    volumeDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: 100,'),
+    );
+    expect(mockInjectJavaScript).not.toHaveBeenLastCalledWith(
+      expect.stringContaining('pageReader.movePage'),
+    );
+
+    pageUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: -100,'),
+    );
+    pageDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: 100,'),
+    );
+
+    // Inverted scroll mode: VolumeUp scrolls down (+100), VolumeDown scrolls up (-100);
+    // PageUp/PageDown stay uninverted.
+    mockUseChapterGeneralSettings.mockReturnValue({
+      autoScroll: false,
+      autoScrollInterval: 1,
+      autoScrollOffset: 100,
+      useVolumeButtons: true,
+      volumeButtonsOffset: 100,
+      pageReader: false,
+      invertVolumeButtons: true,
+      pageReaderDisableAnimation: false,
+    });
+    rerender({});
+
+    volumeUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: 100,'),
+    );
+
+    volumeDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: -100,'),
+    );
+
+    pageUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: -100,'),
+    );
+    pageDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy({top: 100,'),
+    );
+  });
+
+  it('leaves the volume buttons to the reader in front', async () => {
+    mockUseNovelActions.mockReturnValue(createStore().state);
+    mockUseChapterGeneralSettings.mockReturnValue({
+      ...mockUseChapterGeneralSettings(),
+      useVolumeButtons: true,
+    });
+    const setActive = NativeVolumeButtonListener.setActive as jest.Mock;
+    const mockInjectJavaScript = jest.fn();
+    const { result: firstReader, rerender: rerenderFirst } = renderHook(() =>
+      useChapter(
+        { current: { injectJavaScript: mockInjectJavaScript } as any },
+        initialChapter,
+        novel,
+      ),
+    );
+    await waitFor(() =>
+      expect(firstReader.current.chapterContext.loading).toBe(false),
+    );
+    expect(setActive).toHaveBeenLastCalledWith(true);
+    const volumeUp = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'VolumeUp')[1];
+
+    // A novel link covers the first reader, and the linked novel opens a
+    // chapter in a second reader.
+    mockIsFocused = false;
+    rerenderFirst({});
+    expect(setActive).toHaveBeenLastCalledWith(false);
+    mockIsFocused = true;
+    const { result: secondReader, unmount: closeSecond } = renderHook(() =>
+      useChapter({ current: null }, nextChapter, novel),
+    );
+    await waitFor(() =>
+      expect(secondReader.current.chapterContext.loading).toBe(false),
+    );
+
+    volumeUp();
+    expect(mockInjectJavaScript).not.toHaveBeenCalledWith(
+      expect.stringContaining('window.scrollBy'),
+    );
+
+    // Back focuses the first reader before the second one unmounts.
+    rerenderFirst({});
+    closeSecond();
+    expect(setActive).toHaveBeenLastCalledWith(true);
+  });
+
+  it('stops auto-scrolling while another screen covers the reader', async () => {
+    jest.useFakeTimers();
+    try {
+      mockUseNovelActions.mockReturnValue(createStore().state);
+      mockUseChapterGeneralSettings.mockReturnValue({
+        ...mockUseChapterGeneralSettings(),
+        autoScroll: true,
+      });
+      const mockInjectJavaScript = jest.fn();
+      const { result, rerender } = renderHook(() =>
+        useChapter(
+          { current: { injectJavaScript: mockInjectJavaScript } as any },
+          initialChapter,
+          novel,
+        ),
+      );
+      await waitFor(() =>
+        expect(result.current.chapterContext.loading).toBe(false),
+      );
+      act(() => jest.advanceTimersByTime(1000));
+      expect(mockInjectJavaScript).toHaveBeenCalledWith(
+        expect.stringContaining('window.scrollBy'),
+      );
+
+      mockIsFocused = false;
+      rerender({});
+      mockInjectJavaScript.mockClear();
+      act(() => jest.advanceTimersByTime(3000));
+
+      expect(mockInjectJavaScript).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('turns pages and respects invertVolumeButtons in paged mode', async () => {
+    const store = createStore();
+    mockUseNovelActions.mockReturnValue(store.state);
+    mockUseChapterGeneralSettings.mockReturnValue({
+      autoScroll: false,
+      autoScrollInterval: 1,
+      autoScrollOffset: 100,
+      useVolumeButtons: true,
+      volumeButtonsOffset: 100,
+      pageReader: true,
+      invertVolumeButtons: false,
+      pageReaderDisableAnimation: false,
+    });
+    const mockInjectJavaScript = jest.fn();
+
+    const { result, rerender } = renderHook(() =>
+      useChapter(
+        { current: { injectJavaScript: mockInjectJavaScript } as any },
+        initialChapter,
+        novel,
+      ),
+    );
+
+    await waitFor(() =>
+      expect(result.current.chapterContext.loading).toBe(false),
+    );
+
+    const volumeUpCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'VolumeUp');
+    const volumeDownCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'VolumeDown');
+    const pageUpCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'PageUp');
+    const pageDownCall = (
+      NativeVolumeButtonListener.addListener as jest.Mock
+    ).mock.calls.find(([event]) => event === 'PageDown');
+
+    expect(volumeUpCall).toBeDefined();
+    expect(volumeDownCall).toBeDefined();
+    expect(pageUpCall).toBeDefined();
+    expect(pageDownCall).toBeDefined();
+
+    // Default paged mode: VolumeUp moves -1, VolumeDown moves +1
+    volumeUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) - 1)',
+      ),
+    );
+    expect(mockInjectJavaScript).not.toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy'),
+    );
+
+    volumeDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) + 1)',
+      ),
+    );
+    expect(mockInjectJavaScript).not.toHaveBeenLastCalledWith(
+      expect.stringContaining('window.scrollBy'),
+    );
+
+    // Inverted paged mode: VolumeUp moves +1, VolumeDown moves -1;
+    // PageUp/PageDown stay uninverted.
+    mockUseChapterGeneralSettings.mockReturnValue({
+      autoScroll: false,
+      autoScrollInterval: 1,
+      autoScrollOffset: 100,
+      useVolumeButtons: true,
+      volumeButtonsOffset: 100,
+      pageReader: true,
+      invertVolumeButtons: true,
+      pageReaderDisableAnimation: false,
+    });
+    rerender({});
+
+    volumeUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) + 1)',
+      ),
+    );
+
+    volumeDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) - 1)',
+      ),
+    );
+
+    pageUpCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) - 1)',
+      ),
+    );
+    pageDownCall[1]();
+    expect(mockInjectJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        'window.pageReader.movePage((window.pageReader.page?.val ?? 0) + 1)',
+      ),
+    );
+  });
+});

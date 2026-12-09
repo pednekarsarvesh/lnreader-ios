@@ -1,0 +1,393 @@
+import NativeFile, { type DirectoryFileEntry } from '@modules/native-file';
+import NativeZipArchive from '@modules/native-zip-archive';
+import {
+  NovelStatus,
+  type ChapterItem,
+  type SourceNovel,
+} from '@plugins/types';
+import { getMMKVObject, setMMKVObject } from '@utils/mmkv/mmkv';
+import {
+  buildInPlaceChapterRef,
+  extractChapterDependencies,
+  extractHtmlTitle,
+  normalizeZipPath,
+  parseContainerXml,
+  parseInPlaceChapterRef,
+  parseNavToc,
+  parseNcxToc,
+  parseOpfXml,
+  rewriteInPlaceChapterHtml,
+  stripEpubExtension,
+} from './inPlaceEpubParser';
+
+export const LINKED_EPUB_FOLDERS_KEY = 'LINKED_EPUB_FOLDERS';
+
+const MAX_CACHED_CHAPTER_DIRS = 6;
+const naturalCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
+
+export interface LinkedEpubFolder {
+  id: string;
+  name: string;
+  uri: string;
+  addedAt: number;
+}
+
+export interface FolderEpubEntry {
+  id: string;
+  name: string;
+  fileName: string;
+  path: string;
+  uri: string;
+  relativePath: string;
+  size: number;
+  modifiedAt: number;
+  folderId: string;
+  folderName: string;
+  cover?: string;
+}
+
+const getCacheRoot = (): string => {
+  const baseDir =
+    NativeFile.ExternalCachesDirectoryPath ||
+    NativeFile.DocumentDirectoryPath ||
+    NativeFile.ExternalDirectoryPath;
+  return `${baseDir}/in-place-epub`;
+};
+
+const fnv1aHash = (value: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+};
+
+const getExtension = (entryPath: string, fallback = '.bin'): string => {
+  const match = entryPath.match(/\.([a-zA-Z0-9]{1,8})$/);
+  return match ? `.${match[1].toLowerCase()}` : fallback;
+};
+
+const readArchiveTextIfExists = async (
+  handle: number,
+  entryPath: string,
+): Promise<string | null> => {
+  const normalized = normalizeZipPath(entryPath);
+  if (!normalized) {
+    return null;
+  }
+  try {
+    if (!(await NativeZipArchive.archiveEntryExists(handle, normalized))) {
+      return null;
+    }
+    return await NativeZipArchive.readArchiveFile(handle, normalized);
+  } catch {
+    return null;
+  }
+};
+
+export const getLinkedEpubFolders = (): LinkedEpubFolder[] =>
+  getMMKVObject<LinkedEpubFolder[]>(LINKED_EPUB_FOLDERS_KEY) ?? [];
+
+export const addLinkedEpubFolder =
+  async (): Promise<LinkedEpubFolder | null> => {
+    try {
+      const selected = await NativeFile.pickDirectory();
+      const folders = getLinkedEpubFolders();
+      const existing = folders.find(folder => folder.uri === selected.uri);
+      if (existing) {
+        return existing;
+      }
+      const nextFolder: LinkedEpubFolder = {
+        id: fnv1aHash(selected.uri),
+        name: selected.name || 'Selected folder',
+        uri: selected.uri,
+        addedAt: Date.now(),
+      };
+      setMMKVObject(LINKED_EPUB_FOLDERS_KEY, [nextFolder, ...folders]);
+      return nextFolder;
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (code === 'ECANCELLED') {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+export const removeLinkedEpubFolder = (
+  folderId: string,
+): LinkedEpubFolder[] => {
+  const remaining = getLinkedEpubFolders().filter(
+    folder => folder.id !== folderId,
+  );
+  setMMKVObject(LINKED_EPUB_FOLDERS_KEY, remaining);
+  return remaining;
+};
+
+const resolveCachedCoverIfPresent = async (
+  epubTarget: string,
+): Promise<string | undefined> => {
+  const coversDir = `${getCacheRoot()}/covers`;
+  const bookKey = fnv1aHash(epubTarget);
+  for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.cover']) {
+    const candidate = `${coversDir}/${bookKey}${ext}`;
+    if (await NativeFile.exists(candidate)) {
+      return `file://${candidate}`;
+    }
+  }
+  return undefined;
+};
+
+const listRawFolderEpubs = async (
+  folder: LinkedEpubFolder,
+): Promise<DirectoryFileEntry[]> => {
+  if (NativeFile.listDirectoryFiles) {
+    return await NativeFile.listDirectoryFiles(folder.uri, ['epub'], true);
+  }
+  const items = await NativeFile.readDir(folder.uri);
+  return items
+    .filter(item => !item.isDirectory && /\.epub$/i.test(item.name))
+    .map(item => ({
+      name: item.name,
+      path: item.path,
+      uri:
+        item.path.startsWith('content://') || item.path.startsWith('file://')
+          ? item.path
+          : `file://${item.path}`,
+      relativePath: item.name,
+      size: 0,
+      modifiedAt: 0,
+    }));
+};
+
+export const listFolderEpubEntries = async (
+  folders: readonly LinkedEpubFolder[],
+): Promise<FolderEpubEntry[]> => {
+  const allEntries: FolderEpubEntry[] = [];
+
+  for (const folder of folders) {
+    try {
+      const rawFiles = await listRawFolderEpubs(folder);
+      const sorted = [...rawFiles].sort((a, b) =>
+        naturalCollator.compare(
+          a.relativePath || a.name,
+          b.relativePath || b.name,
+        ),
+      );
+      for (const file of sorted) {
+        const targetUri = file.uri || file.path;
+        const cover = await resolveCachedCoverIfPresent(targetUri);
+        allEntries.push({
+          id: `${folder.id}:${fnv1aHash(targetUri)}`,
+          name: stripEpubExtension(file.name),
+          fileName: file.name,
+          path: file.path,
+          uri: targetUri,
+          relativePath: file.relativePath || file.name,
+          size: file.size,
+          modifiedAt: file.modifiedAt,
+          folderId: folder.id,
+          folderName: folder.name,
+          cover,
+        });
+      }
+    } catch {
+      // Skip folders whose permission expired or became temporarily unavailable
+    }
+  }
+
+  return allEntries;
+};
+
+const pruneBookChapterCache = async (bookCacheDir: string): Promise<void> => {
+  try {
+    const dirs = await NativeFile.readDir(bookCacheDir);
+    const cacheDirs = dirs.filter(item => item.isDirectory);
+    if (cacheDirs.length <= MAX_CACHED_CHAPTER_DIRS) {
+      return;
+    }
+    const staleCount = cacheDirs.length - MAX_CACHED_CHAPTER_DIRS;
+    for (const dir of cacheDirs.slice(0, staleCount)) {
+      await NativeFile.unlink(dir.path).catch(() => {});
+    }
+  } catch {
+    // Ignore cache pruning failures
+  }
+};
+
+export const openAndParseInPlaceEpub = async (
+  epubPathOrUri: string,
+): Promise<SourceNovel> => {
+  const handle = await NativeZipArchive.openArchive(epubPathOrUri);
+  try {
+    const containerXml = await readArchiveTextIfExists(
+      handle,
+      'META-INF/container.xml',
+    );
+    if (!containerXml) {
+      throw new Error('Invalid EPUB: META-INF/container.xml not found.');
+    }
+
+    const opfPath = parseContainerXml(containerXml);
+    if (!opfPath) {
+      throw new Error('Invalid EPUB: root OPF path not found.');
+    }
+
+    const opfXml = await readArchiveTextIfExists(handle, opfPath);
+    if (!opfXml) {
+      throw new Error(`Invalid EPUB: OPF file '${opfPath}' could not be read.`);
+    }
+
+    const opf = parseOpfXml(opfXml, opfPath);
+
+    const tocTitles: Record<string, string> = {};
+    if (opf.navPath) {
+      const navHtml = await readArchiveTextIfExists(handle, opf.navPath);
+      if (navHtml) {
+        Object.assign(tocTitles, parseNavToc(navHtml, opf.navPath));
+      }
+    }
+    if (opf.tocPath) {
+      const ncxXml = await readArchiveTextIfExists(handle, opf.tocPath);
+      if (ncxXml) {
+        const ncxMap = parseNcxToc(ncxXml, opf.tocPath);
+        for (const [entryPath, label] of Object.entries(ncxMap)) {
+          if (!tocTitles[entryPath]) {
+            tocTitles[entryPath] = label;
+          }
+        }
+      }
+    }
+
+    const fallbackFileName = stripEpubExtension(
+      decodeURIComponent(epubPathOrUri.split('/').pop() || 'Untitled EPUB'),
+    );
+
+    let coverUri = await resolveCachedCoverIfPresent(epubPathOrUri);
+    if (!coverUri && opf.coverPath) {
+      try {
+        const coverExt = getExtension(opf.coverPath, '.cover');
+        const coversDir = `${getCacheRoot()}/covers`;
+        await NativeFile.mkdir(coversDir);
+        const coverDest = `${coversDir}/${fnv1aHash(epubPathOrUri)}${coverExt}`;
+        await NativeZipArchive.extractArchiveFile(
+          handle,
+          opf.coverPath,
+          coverDest,
+        );
+        coverUri = `file://${coverDest}`;
+      } catch {
+        // Optional cover extraction failure should never block reading
+      }
+    }
+
+    const chapters: ChapterItem[] = opf.spineItems.map((spineItem, index) => {
+      const baseTitle =
+        tocTitles[spineItem.resolvedPath] || `Chapter ${index + 1}`;
+      return {
+        name: baseTitle,
+        chapterNumber: index + 1,
+        path: buildInPlaceChapterRef(epubPathOrUri, spineItem.resolvedPath),
+      };
+    });
+
+    if (!chapters.length) {
+      throw new Error('No readable chapters found inside EPUB spine.');
+    }
+
+    return {
+      id: undefined,
+      name: opf.title || fallbackFileName,
+      path: epubPathOrUri,
+      cover: coverUri,
+      author: opf.author,
+      summary: opf.summary,
+      genres: opf.genres,
+      status: NovelStatus.Completed,
+      chapters,
+    };
+  } finally {
+    await NativeZipArchive.closeArchive(handle).catch(() => {});
+  }
+};
+
+export const loadInPlaceEpubChapter = async (
+  chapterRef: string,
+): Promise<string> => {
+  const parsed = parseInPlaceChapterRef(chapterRef);
+  if (!parsed) {
+    throw new Error(`Invalid in-place EPUB chapter reference: ${chapterRef}`);
+  }
+
+  const handle = await NativeZipArchive.openArchive(parsed.epubPath);
+  try {
+    const rawHtml = await readArchiveTextIfExists(handle, parsed.entryPath);
+    if (rawHtml === null) {
+      throw new Error(
+        `Chapter entry '${parsed.entryPath}' not found inside EPUB.`,
+      );
+    }
+
+    const deps = extractChapterDependencies(rawHtml, parsed.entryPath);
+    const cssBlocks: string[] = [];
+    for (const cssPath of deps.cssPaths) {
+      const css = await readArchiveTextIfExists(handle, cssPath);
+      if (css) {
+        cssBlocks.push(css);
+      }
+    }
+
+    const imageUriByEntryPath: Record<string, string> = {};
+    if (deps.imagePaths.length > 0) {
+      const bookDir = `${getCacheRoot()}/chapters/${fnv1aHash(parsed.epubPath)}`;
+      const chapterDir = `${bookDir}/${fnv1aHash(parsed.entryPath)}`;
+      await NativeFile.mkdir(chapterDir);
+
+      for (let i = 0; i < deps.imagePaths.length; i++) {
+        const imgEntry = deps.imagePaths[i];
+        const ext = getExtension(imgEntry, '.img');
+        const destPath = `${chapterDir}/img_${fnv1aHash(imgEntry)}${ext}`;
+        try {
+          if (!(await NativeFile.exists(destPath))) {
+            if (await NativeZipArchive.archiveEntryExists(handle, imgEntry)) {
+              await NativeZipArchive.extractArchiveFile(
+                handle,
+                imgEntry,
+                destPath,
+              );
+            }
+          }
+          if (await NativeFile.exists(destPath)) {
+            imageUriByEntryPath[imgEntry] = `file://${destPath}`;
+          }
+        } catch {
+          // Skip broken image reference without blocking text
+        }
+      }
+
+      void pruneBookChapterCache(bookDir);
+    }
+
+    const titleFallback = extractHtmlTitle(rawHtml);
+    const html = rewriteInPlaceChapterHtml({
+      rawHtml,
+      chapterEntryPath: parsed.entryPath,
+      cssBlocks,
+      imageUriByEntryPath,
+    });
+
+    if (html.trim()) {
+      return html;
+    }
+    return titleFallback ? `<p>${titleFallback}</p>` : '';
+  } finally {
+    await NativeZipArchive.closeArchive(handle).catch(() => {});
+  }
+};

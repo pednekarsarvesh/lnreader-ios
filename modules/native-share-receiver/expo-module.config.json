@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["NativeShareReceiverModule"],
+    "appDelegateSubscribers": ["ShareReceiverAppDelegateSubscriber"]
+  },
+  "android": {
+    "modules": ["expo.modules.nativesharereceiver.NativeShareReceiverModule"]
+  }
+}
