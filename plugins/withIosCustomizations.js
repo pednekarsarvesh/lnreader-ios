@@ -58,6 +58,15 @@ const withIosCustomizations = config => {
     end`;
 
     let contents = modConfig.modResults.contents;
+    if (!contents.includes('lnreader-ios-modular-headers')) {
+      const modularMarker = 'use_expo_modules!';
+      if (contents.includes(modularMarker)) {
+        contents = contents.replace(
+          modularMarker,
+          `${modularMarker}\n  # lnreader-ios-modular-headers\n  pod 'GoogleUtilities', :modular_headers => true\n  pod 'RecaptchaInterop', :modular_headers => true`,
+        );
+      }
+    }
     if (!contents.includes('lnreader-ios-pod-deployment-target')) {
       const marker = 'post_install do |installer|';
       if (contents.includes(marker)) {
