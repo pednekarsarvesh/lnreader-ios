@@ -52,15 +52,30 @@ jobs:
       - name: Prebuild iOS native project
         run: pnpm exec expo prebuild --platform ios --clean --no-install
 
+      - name: Select Xcode 26
+        run: |
+          XCODE_APP=""
+          for candidate in /Applications/Xcode_26*.app; do
+            if [ -d "$candidate" ]; then
+              XCODE_APP="$candidate"
+            fi
+          done
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
       - name: Cache CocoaPods
         uses: actions/cache@v4
         with:
           path: |
             ios/Pods
             ~/Library/Caches/CocoaPods
-          key: ${{ runner.os }}-pods-${{ hashFiles('ios/Podfile.lock', 'app.json', 'package.json') }}
+          key: ${{ runner.os }}-pods-xcode26-${{ hashFiles('ios/Podfile.lock', 'app.json', 'package.json') }}
           restore-keys: |
-            ${{ runner.os }}-pods-
+            ${{ runner.os }}-pods-xcode26-
 
       - name: Install CocoaPods dependencies
         run: |
