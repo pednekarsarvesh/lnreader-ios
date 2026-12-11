@@ -46,6 +46,48 @@ const patchOpSqliteForRn88 = projectRoot => {
   fs.writeFileSync(opSqlitePath, contents, 'utf8');
 };
 
+const patchExpoModulesJsiForSwift62 = projectRoot => {
+  const jsObjectPath = path.join(
+    projectRoot,
+    'node_modules',
+    'expo-modules-jsi',
+    'apple',
+    'Sources',
+    'ExpoModulesJSI',
+    'Runtime',
+    'Values',
+    'JavaScriptObject.swift',
+  );
+  if (!fs.existsSync(jsObjectPath)) {
+    return;
+  }
+
+  let contents = fs.readFileSync(jsObjectPath, 'utf8');
+  if (contents.includes('UncheckedSendable(slot)')) {
+    return;
+  }
+
+  const targetPattern =
+    /try runtime\._withUnsafeGuaranteedRef \{ runtime in\r?\n\s*try JavaScriptActor\.assumeIsolated \{\r?\n\s*try encode\(JavaScriptValue\.Slot\(slot\), runtime\)\r?\n\s*\}\r?\n\s*\}/;
+  if (!targetPattern.test(contents)) {
+    return;
+  }
+
+  contents = contents.replace(
+    targetPattern,
+    [
+      'let sendableSlot = UncheckedSendable(slot)',
+      '    try runtime._withUnsafeGuaranteedRef { runtime in',
+      '      try JavaScriptActor.assumeIsolated {',
+      '        try encode(JavaScriptValue.Slot(sendableSlot.value), runtime)',
+      '      }',
+      '    }',
+    ].join('\n'),
+  );
+
+  fs.writeFileSync(jsObjectPath, contents, 'utf8');
+};
+
 const withIosCustomizations = config => {
   config = withInfoPlist(config, modConfig => {
     const infoPlist = modConfig.modResults;
@@ -120,6 +162,7 @@ const withIosCustomizations = config => {
     'ios',
     modConfig => {
       patchOpSqliteForRn88(modConfig.modRequest.projectRoot);
+      patchExpoModulesJsiForSwift62(modConfig.modRequest.projectRoot);
       return modConfig;
     },
   ]);
