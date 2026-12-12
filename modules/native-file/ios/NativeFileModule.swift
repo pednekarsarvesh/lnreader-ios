@@ -104,7 +104,7 @@ private enum SecurityScopedBookmarkStore {
   }
 }
 
-private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+internal final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
   private let onPick: ([URL]) -> Void
   private let onCancel: () -> Void
   private var settled = false
@@ -122,7 +122,7 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     }
   }
 
-  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+  @objc func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
     guard !settled else { return }
     settled = true
     finish(controller) { [onPick] in
@@ -130,7 +130,7 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     }
   }
 
-  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+  @objc func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
     guard !settled else { return }
     settled = true
     finish(controller) { [onCancel] in
@@ -138,7 +138,7 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     }
   }
 
-  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+  @objc func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
     guard !settled else { return }
     settled = true
     onCancel()

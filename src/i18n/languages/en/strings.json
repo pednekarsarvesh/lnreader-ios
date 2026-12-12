@@ -1045,8 +1045,10 @@
     "addFolder": "Link Folder",
     "addFiles": "Open EPUB Files",
     "linkedFilesChip": "Selected Files",
+    "iosAppFilesChip": "On My iPhone → LNReader",
     "searchPlaceholder": "Search EPUB files in linked folders...",
     "emptyNoFolder": "Link a folder from your Files app to browse and read EPUBs directly without copying them into LNReader.",
+    "emptyIosGuide": "Put your .epub files or folders inside Files app → On My iPhone → LNReader → EPUBs and tap Refresh, or link a folder below.",
     "emptyNoEpubs": "No .epub files found in the selected folder."
   }
 }

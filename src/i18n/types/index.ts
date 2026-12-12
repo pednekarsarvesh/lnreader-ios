@@ -884,7 +884,9 @@ export interface StringMap {
   'filesFolders.addFolder': 'string';
   'filesFolders.addFiles': 'string';
   'filesFolders.linkedFilesChip': 'string';
+  'filesFolders.iosAppFilesChip': 'string';
   'filesFolders.searchPlaceholder': 'string';
   'filesFolders.emptyNoFolder': 'string';
+  'filesFolders.emptyIosGuide': 'string';
   'filesFolders.emptyNoEpubs': 'string';
 }

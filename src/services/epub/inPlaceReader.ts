@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import NativeFile, { type DirectoryFileEntry } from '@modules/native-file';
 import NativeZipArchive from '@modules/native-zip-archive';
 import {
@@ -23,6 +24,14 @@ import {
 export const LINKED_EPUB_FOLDERS_KEY = 'LINKED_EPUB_FOLDERS';
 export const LINKED_EPUB_FILES_KEY = 'LINKED_EPUB_FILES';
 export const LINKED_FILES_GROUP_ID = '__linked_files__';
+export const BUILTIN_IOS_FILES_FOLDER_ID = '__ios_app_documents__';
+
+const INTERNAL_DOCUMENTS_PREFIXES = [
+  'Plugins/',
+  'Novels/',
+  'Backups/',
+  'in-place-epub/',
+];
 
 const MAX_CACHED_CHAPTER_DIRS = 6;
 const naturalCollator = new Intl.Collator(undefined, {
@@ -244,6 +253,29 @@ export const listLinkedFileEpubEntries = async (
   return entries;
 };
 
+export const ensureDefaultIosFilesFolder = async (
+  label = 'On My iPhone → LNReader',
+): Promise<LinkedEpubFolder | null> => {
+  if (Platform.OS !== 'ios') {
+    return null;
+  }
+  const docsPath = NativeFile.DocumentDirectoryPath;
+  if (!docsPath) {
+    return null;
+  }
+  try {
+    await NativeFile.mkdir(`${docsPath}/EPUBs`);
+  } catch {
+    // Keep scanning Documents even if EPUBs subfolder creation fails
+  }
+  return {
+    id: BUILTIN_IOS_FILES_FOLDER_ID,
+    name: label,
+    uri: docsPath,
+    addedAt: 0,
+  };
+};
+
 const resolveCachedCoverIfPresent = async (
   epubTarget: string,
 ): Promise<string | undefined> => {
@@ -288,7 +320,16 @@ export const listFolderEpubEntries = async (
   for (const folder of folders) {
     try {
       const rawFiles = await listRawFolderEpubs(folder);
-      const sorted = [...rawFiles].sort((a, b) =>
+      const filteredRawFiles =
+        folder.id === BUILTIN_IOS_FILES_FOLDER_ID
+          ? rawFiles.filter(file => {
+              const rel = file.relativePath || file.name;
+              return !INTERNAL_DOCUMENTS_PREFIXES.some(prefix =>
+                rel.startsWith(prefix),
+              );
+            })
+          : rawFiles;
+      const sorted = [...filteredRawFiles].sort((a, b) =>
         naturalCollator.compare(
           a.relativePath || a.name,
           b.relativePath || b.name,

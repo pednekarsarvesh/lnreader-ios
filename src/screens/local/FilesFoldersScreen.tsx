@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FlatList,
   Image,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -22,7 +23,9 @@ import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import {
   addLinkedEpubFiles,
   addLinkedEpubFolder,
+  BUILTIN_IOS_FILES_FOLDER_ID,
   clearLinkedEpubFiles,
+  ensureDefaultIosFilesFolder,
   type FolderEpubEntry,
   getLinkedEpubFiles,
   getLinkedEpubFolders,
@@ -50,6 +53,9 @@ const formatFileSize = (bytes: number): string => {
 
 const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
   const theme = useTheme();
+  const [builtinFolder, setBuiltinFolder] = useState<LinkedEpubFolder | null>(
+    null,
+  );
   const [folders, setFolders] = useState<LinkedEpubFolder[]>(() =>
     getLinkedEpubFolders(),
   );
@@ -60,6 +66,25 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+
+  const allFolders = useMemo(
+    () => (builtinFolder ? [builtinFolder, ...folders] : folders),
+    [builtinFolder, folders],
+  );
+
+  useEffect(() => {
+    let active = true;
+    void ensureDefaultIosFilesFolder(
+      getString('filesFolders.iosAppFilesChip'),
+    ).then(folder => {
+      if (active) {
+        setBuiltinFolder(folder);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadAllEntries = useCallback(
     async (
@@ -100,7 +125,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
 
   useEffect(() => {
     let active = true;
-    void loadAllEntries(folders, linkedFiles)
+    void loadAllEntries(allFolders, linkedFiles)
       .then(scanned => {
         if (active) {
           setEntries(scanned);
@@ -114,7 +139,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
     return () => {
       active = false;
     };
-  }, [folders, linkedFiles, loadAllEntries]);
+  }, [allFolders, linkedFiles, loadAllEntries]);
 
   const handleAddFolder = useCallback(async () => {
     try {
@@ -290,7 +315,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         <PaperAppbar.Action
           icon="refresh"
           iconColor={theme.onSurface}
-          onPress={() => void scanFolders(folders, linkedFiles)}
+          onPress={() => void scanFolders(allFolders, linkedFiles)}
         />
       </Appbar>
 
@@ -302,7 +327,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         textColor={theme.onSurfaceVariant}
       />
 
-      {folders.length > 0 || linkedFiles.length > 0 ? (
+      {allFolders.length > 0 || linkedFiles.length > 0 ? (
         <View style={styles.controls}>
           <View
             style={[
@@ -359,8 +384,9 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
                 {getString('common.all')} ({entries.length})
               </Text>
             </Pressable>
-            {folders.map(folder => {
+            {allFolders.map(folder => {
               const selected = selectedFolderId === folder.id;
+              const isBuiltin = folder.id === BUILTIN_IOS_FILES_FOLDER_ID;
               return (
                 <View
                   key={folder.id}
@@ -402,20 +428,22 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
                       {folder.name}
                     </Text>
                   </Pressable>
-                  <Pressable
-                    hitSlop={8}
-                    onPress={() => handleRemoveFolder(folder.id)}
-                  >
-                    <MaterialCommunityIcons
-                      name="close-circle"
-                      size={16}
-                      color={
-                        selected
-                          ? theme.onSecondaryContainer
-                          : theme.onSurfaceVariant
-                      }
-                    />
-                  </Pressable>
+                  {isBuiltin ? null : (
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => handleRemoveFolder(folder.id)}
+                    >
+                      <MaterialCommunityIcons
+                        name="close-circle"
+                        size={16}
+                        color={
+                          selected
+                            ? theme.onSecondaryContainer
+                            : theme.onSurfaceVariant
+                        }
+                      />
+                    </Pressable>
+                  )}
                 </View>
               );
             })}
@@ -495,7 +523,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => void scanFolders(folders, linkedFiles)}
+            onRefresh={() => void scanFolders(allFolders, linkedFiles)}
             colors={[theme.onPrimary]}
             progressBackgroundColor={theme.primary}
           />
@@ -509,7 +537,11 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
             }
             description={
               folders.length === 0 && linkedFiles.length === 0
-                ? getString('filesFolders.emptyNoFolder')
+                ? getString(
+                    Platform.OS === 'ios'
+                      ? 'filesFolders.emptyIosGuide'
+                      : 'filesFolders.emptyNoFolder',
+                  )
                 : getString('filesFolders.emptyNoEpubs')
             }
             theme={theme}
@@ -529,7 +561,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         }
       />
 
-      {folders.length > 0 || linkedFiles.length > 0 ? (
+      {allFolders.length > 0 || linkedFiles.length > 0 ? (
         <View style={styles.footerBar}>
           <View style={styles.footerActions}>
             <View style={styles.footerButton}>
