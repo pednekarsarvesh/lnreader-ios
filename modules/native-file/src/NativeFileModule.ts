@@ -33,6 +33,10 @@ type NativeFileModule = {
   AppContainerPath?: string;
   createDocument(filename: string, mimeType: string): Promise<string>;
   pickDocument(mimeType: string): Promise<string>;
+  pickDocuments?(
+    mimeType: string,
+    allowMultiple: boolean,
+  ): Promise<DirectoryFileEntry[]>;
   pickDirectory(): Promise<DirectorySelection>;
   writeFile(path: string, content: string): Promise<void>;
   readFile(path: string): Promise<string>;

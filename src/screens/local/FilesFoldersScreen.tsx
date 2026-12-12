@@ -20,11 +20,17 @@ import { getString } from '@i18n/translations';
 import { FilesFoldersScreenProps } from '@navigators/types';
 import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import {
+  addLinkedEpubFiles,
   addLinkedEpubFolder,
+  clearLinkedEpubFiles,
   type FolderEpubEntry,
+  getLinkedEpubFiles,
   getLinkedEpubFolders,
+  LINKED_FILES_GROUP_ID,
+  type LinkedEpubFile,
   type LinkedEpubFolder,
   listFolderEpubEntries,
+  listLinkedFileEpubEntries,
   removeLinkedEpubFolder,
 } from '@services/epub/inPlaceReader';
 import { showToast } from '@utils/showToast';
@@ -47,16 +53,41 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
   const [folders, setFolders] = useState<LinkedEpubFolder[]>(() =>
     getLinkedEpubFolders(),
   );
+  const [linkedFiles, setLinkedFiles] = useState<LinkedEpubFile[]>(() =>
+    getLinkedEpubFiles(),
+  );
   const [entries, setEntries] = useState<FolderEpubEntry[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
 
+  const loadAllEntries = useCallback(
+    async (
+      targetFolders: readonly LinkedEpubFolder[],
+      targetFiles: readonly LinkedEpubFile[],
+    ): Promise<FolderEpubEntry[]> => {
+      const [folderEntries, fileEntries] = await Promise.all([
+        listFolderEpubEntries(targetFolders),
+        listLinkedFileEpubEntries(
+          targetFiles,
+          getString('filesFolders.linkedFilesChip'),
+        ),
+      ]);
+      const seenUris = new Set(folderEntries.map(item => item.uri));
+      const uniqueFiles = fileEntries.filter(item => !seenUris.has(item.uri));
+      return [...uniqueFiles, ...folderEntries];
+    },
+    [],
+  );
+
   const scanFolders = useCallback(
-    async (targetFolders: readonly LinkedEpubFolder[]) => {
+    async (
+      targetFolders: readonly LinkedEpubFolder[],
+      targetFiles: readonly LinkedEpubFile[],
+    ) => {
       setRefreshing(true);
       try {
-        const scanned = await listFolderEpubEntries(targetFolders);
+        const scanned = await loadAllEntries(targetFolders, targetFiles);
         setEntries(scanned);
       } catch (error) {
         showToast(error instanceof Error ? error.message : String(error));
@@ -64,12 +95,12 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         setRefreshing(false);
       }
     },
-    [],
+    [loadAllEntries],
   );
 
   useEffect(() => {
     let active = true;
-    void listFolderEpubEntries(folders)
+    void loadAllEntries(folders, linkedFiles)
       .then(scanned => {
         if (active) {
           setEntries(scanned);
@@ -83,7 +114,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
     return () => {
       active = false;
     };
-  }, [folders]);
+  }, [folders, linkedFiles, loadAllEntries]);
 
   const handleAddFolder = useCallback(async () => {
     try {
@@ -92,6 +123,18 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         const nextFolders = getLinkedEpubFolders();
         setFolders(nextFolders);
         setSelectedFolderId(added.id);
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
+  const handleAddFiles = useCallback(async () => {
+    try {
+      const added = await addLinkedEpubFiles();
+      if (added.length > 0) {
+        setLinkedFiles(getLinkedEpubFiles());
+        setSelectedFolderId(LINKED_FILES_GROUP_ID);
       }
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
@@ -108,6 +151,13 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
     },
     [selectedFolderId],
   );
+
+  const handleClearLinkedFiles = useCallback(() => {
+    setLinkedFiles(clearLinkedEpubFiles());
+    if (selectedFolderId === LINKED_FILES_GROUP_ID) {
+      setSelectedFolderId(null);
+    }
+  }, [selectedFolderId]);
 
   const openEpubInPlace = useCallback(
     (entry: FolderEpubEntry) => {
@@ -233,9 +283,14 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
           onPress={() => void handleAddFolder()}
         />
         <PaperAppbar.Action
+          icon="file-plus-outline"
+          iconColor={theme.onSurface}
+          onPress={() => void handleAddFiles()}
+        />
+        <PaperAppbar.Action
           icon="refresh"
           iconColor={theme.onSurface}
-          onPress={() => void scanFolders(folders)}
+          onPress={() => void scanFolders(folders, linkedFiles)}
         />
       </Appbar>
 
@@ -247,7 +302,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         textColor={theme.onSurfaceVariant}
       />
 
-      {folders.length > 0 ? (
+      {folders.length > 0 || linkedFiles.length > 0 ? (
         <View style={styles.controls}>
           <View
             style={[
@@ -364,6 +419,66 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
                 </View>
               );
             })}
+            {linkedFiles.length > 0 ? (
+              <View
+                style={[
+                  styles.chip,
+                  {
+                    backgroundColor:
+                      selectedFolderId === LINKED_FILES_GROUP_ID
+                        ? theme.secondaryContainer
+                        : theme.surfaceVariant,
+                  },
+                ]}
+              >
+                <Pressable
+                  onPress={() =>
+                    setSelectedFolderId(
+                      selectedFolderId === LINKED_FILES_GROUP_ID
+                        ? null
+                        : LINKED_FILES_GROUP_ID,
+                    )
+                  }
+                  style={styles.chipLabelButton}
+                >
+                  <MaterialCommunityIcons
+                    name="book-multiple-outline"
+                    size={16}
+                    color={
+                      selectedFolderId === LINKED_FILES_GROUP_ID
+                        ? theme.onSecondaryContainer
+                        : theme.onSurfaceVariant
+                    }
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.chipText,
+                      {
+                        color:
+                          selectedFolderId === LINKED_FILES_GROUP_ID
+                            ? theme.onSecondaryContainer
+                            : theme.onSurfaceVariant,
+                      },
+                    ]}
+                  >
+                    {getString('filesFolders.linkedFilesChip')} (
+                    {linkedFiles.length})
+                  </Text>
+                </Pressable>
+                <Pressable hitSlop={8} onPress={handleClearLinkedFiles}>
+                  <MaterialCommunityIcons
+                    name="close-circle"
+                    size={16}
+                    color={
+                      selectedFolderId === LINKED_FILES_GROUP_ID
+                        ? theme.onSecondaryContainer
+                        : theme.onSurfaceVariant
+                    }
+                  />
+                </Pressable>
+              </View>
+            ) : null}
           </ScrollView>
         </View>
       ) : null}
@@ -380,16 +495,20 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => void scanFolders(folders)}
+            onRefresh={() => void scanFolders(folders, linkedFiles)}
             colors={[theme.onPrimary]}
             progressBackgroundColor={theme.primary}
           />
         }
         ListEmptyComponent={
           <EmptyView
-            icon={folders.length === 0 ? '📁' : '(・_・;)'}
+            icon={
+              folders.length === 0 && linkedFiles.length === 0
+                ? '📁'
+                : '(・_・;)'
+            }
             description={
-              folders.length === 0
+              folders.length === 0 && linkedFiles.length === 0
                 ? getString('filesFolders.emptyNoFolder')
                 : getString('filesFolders.emptyNoEpubs')
             }
@@ -400,19 +519,36 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
                 title: getString('filesFolders.addFolder'),
                 onPress: () => void handleAddFolder(),
               },
+              {
+                iconName: 'file-plus-outline',
+                title: getString('filesFolders.addFiles'),
+                onPress: () => void handleAddFiles(),
+              },
             ]}
           />
         }
       />
 
-      {folders.length > 0 ? (
+      {folders.length > 0 || linkedFiles.length > 0 ? (
         <View style={styles.footerBar}>
-          <Button
-            mode="contained"
-            icon="folder-plus-outline"
-            title={getString('filesFolders.addFolder')}
-            onPress={() => void handleAddFolder()}
-          />
+          <View style={styles.footerActions}>
+            <View style={styles.footerButton}>
+              <Button
+                mode="contained"
+                icon="folder-plus-outline"
+                title={getString('filesFolders.addFolder')}
+                onPress={() => void handleAddFolder()}
+              />
+            </View>
+            <View style={styles.footerButton}>
+              <Button
+                mode="outlined"
+                icon="file-plus-outline"
+                title={getString('filesFolders.addFiles')}
+                onPress={() => void handleAddFiles()}
+              />
+            </View>
+          </View>
         </View>
       ) : null}
     </SafeAreaView>
@@ -477,8 +613,15 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: 'center',
   },
+  footerActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   footerBar: {
     padding: 12,
+  },
+  footerButton: {
+    flex: 1,
   },
   listContent: {
     paddingBottom: 24,

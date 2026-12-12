@@ -21,6 +21,8 @@ import {
 } from './inPlaceEpubParser';
 
 export const LINKED_EPUB_FOLDERS_KEY = 'LINKED_EPUB_FOLDERS';
+export const LINKED_EPUB_FILES_KEY = 'LINKED_EPUB_FILES';
+export const LINKED_FILES_GROUP_ID = '__linked_files__';
 
 const MAX_CACHED_CHAPTER_DIRS = 6;
 const naturalCollator = new Intl.Collator(undefined, {
@@ -129,6 +131,117 @@ export const removeLinkedEpubFolder = (
   );
   setMMKVObject(LINKED_EPUB_FOLDERS_KEY, remaining);
   return remaining;
+};
+
+export interface LinkedEpubFile {
+  id: string;
+  name: string;
+  fileName: string;
+  path: string;
+  uri: string;
+  size: number;
+  modifiedAt: number;
+  addedAt: number;
+}
+
+export const getLinkedEpubFiles = (): LinkedEpubFile[] =>
+  getMMKVObject<LinkedEpubFile[]>(LINKED_EPUB_FILES_KEY) ?? [];
+
+export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
+  try {
+    let picked: DirectoryFileEntry[] = [];
+    if (NativeFile.pickDocuments) {
+      picked = await NativeFile.pickDocuments('application/epub+zip', true);
+    } else {
+      const uri = await NativeFile.pickDocument('application/epub+zip');
+      if (uri) {
+        const cleanUri = uri.split('?')[0];
+        const rawName = decodeURIComponent(
+          cleanUri.split('/').pop() || 'book.epub',
+        );
+        picked = [
+          {
+            name: rawName,
+            path: uri,
+            uri,
+            relativePath: rawName,
+            size: 0,
+            modifiedAt: Date.now(),
+          },
+        ];
+      }
+    }
+
+    const epubFiles = picked.filter(item => /\.epub$/i.test(item.name));
+    if (epubFiles.length === 0) {
+      return [];
+    }
+
+    const existing = getLinkedEpubFiles();
+    const existingUris = new Set(existing.map(file => file.uri));
+    const added: LinkedEpubFile[] = [];
+
+    for (const file of epubFiles) {
+      const targetUri = file.uri || file.path;
+      if (!targetUri || existingUris.has(targetUri)) {
+        continue;
+      }
+      existingUris.add(targetUri);
+      added.push({
+        id: `${LINKED_FILES_GROUP_ID}:${fnv1aHash(targetUri)}`,
+        name: stripEpubExtension(file.name),
+        fileName: file.name,
+        path: file.path || targetUri,
+        uri: targetUri,
+        size: file.size || 0,
+        modifiedAt: file.modifiedAt || Date.now(),
+        addedAt: Date.now(),
+      });
+    }
+
+    if (added.length > 0) {
+      setMMKVObject(LINKED_EPUB_FILES_KEY, [...added, ...existing]);
+    }
+    return added;
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (code === 'ECANCELLED') {
+      return [];
+    }
+    throw error;
+  }
+};
+
+export const clearLinkedEpubFiles = (): LinkedEpubFile[] => {
+  setMMKVObject(LINKED_EPUB_FILES_KEY, []);
+  return [];
+};
+
+export const listLinkedFileEpubEntries = async (
+  files: readonly LinkedEpubFile[],
+  folderName: string,
+): Promise<FolderEpubEntry[]> => {
+  const entries: FolderEpubEntry[] = [];
+  for (const file of files) {
+    const cover = await resolveCachedCoverIfPresent(file.uri);
+    entries.push({
+      id: file.id,
+      name: file.name,
+      fileName: file.fileName,
+      path: file.path,
+      uri: file.uri,
+      relativePath: file.fileName,
+      size: file.size,
+      modifiedAt: file.modifiedAt,
+      folderId: LINKED_FILES_GROUP_ID,
+      folderName,
+      cover,
+    });
+  }
+  return entries;
 };
 
 const resolveCachedCoverIfPresent = async (

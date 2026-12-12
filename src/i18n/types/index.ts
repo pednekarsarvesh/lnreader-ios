@@ -882,6 +882,8 @@ export interface StringMap {
   'filesFolders.subtitle': 'string';
   'filesFolders.inPlaceBanner': 'string';
   'filesFolders.addFolder': 'string';
+  'filesFolders.addFiles': 'string';
+  'filesFolders.linkedFilesChip': 'string';
   'filesFolders.searchPlaceholder': 'string';
   'filesFolders.emptyNoFolder': 'string';
   'filesFolders.emptyNoEpubs': 'string';

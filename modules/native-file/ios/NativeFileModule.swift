@@ -14,11 +14,16 @@ private enum SecurityScopedBookmarkStore {
         url.stopAccessingSecurityScopedResource()
       }
     }
-    guard let data = try? url.bookmarkData(
+    let data = (try? url.bookmarkData(
+      options: .minimalBookmark,
+      includingResourceValuesForKeys: nil,
+      relativeTo: nil
+    )) ?? (try? url.bookmarkData(
       options: [],
       includingResourceValuesForKeys: nil,
       relativeTo: nil
-    ) else {
+    ))
+    guard let data else {
       return
     }
     lock.lock()
@@ -82,7 +87,20 @@ private enum SecurityScopedBookmarkStore {
       }
     }
 
-    return try work(url)
+    let resolvedTarget: URL
+    if let bookmarkedURL,
+       let matchedKey {
+      let normalizedKey = matchedKey.hasSuffix("/") ? String(matchedKey.dropLast()) : matchedKey
+      if targetPath == normalizedKey {
+        resolvedTarget = bookmarkedURL
+      } else {
+        resolvedTarget = url
+      }
+    } else {
+      resolvedTarget = url
+    }
+
+    return try work(resolvedTarget)
   }
 }
 
@@ -96,16 +114,28 @@ private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegat
     self.onCancel = onCancel
   }
 
+  private func finish(_ controller: UIDocumentPickerViewController, action: @escaping () -> Void) {
+    if controller.presentingViewController != nil && !controller.isBeingDismissed {
+      controller.dismiss(animated: true, completion: action)
+    } else {
+      action()
+    }
+  }
+
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
     guard !settled else { return }
     settled = true
-    onPick(urls)
+    finish(controller) { [onPick] in
+      onPick(urls)
+    }
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
     guard !settled else { return }
     settled = true
-    onCancel()
+    finish(controller) { [onCancel] in
+      onCancel()
+    }
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -173,52 +203,71 @@ public class NativeFileModule: Module {
   private func presentPicker(
     types: [UTType],
     asCopy: Bool,
+    allowMultiple: Bool = false,
     promise: Promise,
-    handler: @escaping (URL) throws -> Any?
+    handler: @escaping ([URL]) throws -> Any?
   ) {
-    DispatchQueue.main.async {
-      guard self.activePickerCoordinator == nil else {
-        promise.reject("EBUSY", "Another document selection is already active")
-        return
-      }
-      guard let presenter = self.topViewController() else {
-        promise.reject("ENOACTIVITY", "No active view controller to present document picker")
-        return
-      }
+    guard self.activePickerCoordinator == nil else {
+      promise.reject("EBUSY", "Another document selection is already active")
+      return
+    }
+    guard let presenter = self.appContext?.utilities?.currentViewController() ?? self.topViewController() else {
+      promise.reject("ENOACTIVITY", "No active view controller to present document picker")
+      return
+    }
 
-      let picker = types == [.folder]
-        ? UIDocumentPickerViewController(forOpeningContentTypes: types)
-        : UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: asCopy)
-      picker.allowsMultipleSelection = false
+    let picker = types == [.folder]
+      ? UIDocumentPickerViewController(forOpeningContentTypes: types)
+      : UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: asCopy)
+    picker.allowsMultipleSelection = allowMultiple
+    picker.shouldShowFileExtensions = true
+    picker.modalPresentationStyle = .pageSheet
 
-      let coordinator = DocumentPickerCoordinator(
-        onPick: { [weak self] urls in
-          self?.activePickerCoordinator = nil
-          guard let url = urls.first else {
-            promise.reject("ECANCELLED", "Document selection was cancelled")
-            return
-          }
+    if let popover = picker.popoverPresentationController {
+      popover.sourceView = presenter.view
+      popover.sourceRect = CGRect(
+        x: presenter.view.bounds.midX,
+        y: presenter.view.bounds.midY,
+        width: 0,
+        height: 0
+      )
+      popover.permittedArrowDirections = []
+    }
+
+    let coordinator = DocumentPickerCoordinator(
+      onPick: { [weak self] urls in
+        self?.activePickerCoordinator = nil
+        guard !urls.isEmpty else {
+          promise.reject("ECANCELLED", "Document selection was cancelled")
+          return
+        }
+        for url in urls {
           SecurityScopedBookmarkStore.save(url: url)
-          do {
-            let result = try SecurityScopedBookmarkStore.withAccess(to: url) { accessedURL in
-              try handler(accessedURL)
+        }
+        do {
+          if urls.count == 1, let firstURL = urls.first {
+            let result = try SecurityScopedBookmarkStore.withAccess(to: firstURL) { accessedURL in
+              try handler([accessedURL])
             }
             promise.resolve(result)
-          } catch {
-            promise.reject("EFILE", error.localizedDescription)
+          } else {
+            let result = try handler(urls)
+            promise.resolve(result)
           }
-        },
-        onCancel: { [weak self] in
-          self?.activePickerCoordinator = nil
-          promise.reject("ECANCELLED", "Document selection was cancelled")
+        } catch {
+          promise.reject("EFILE", error.localizedDescription)
         }
-      )
+      },
+      onCancel: { [weak self] in
+        self?.activePickerCoordinator = nil
+        promise.reject("ECANCELLED", "Document selection was cancelled")
+      }
+    )
 
-      self.activePickerCoordinator = coordinator
-      picker.delegate = coordinator
-      picker.presentationController?.delegate = coordinator
-      presenter.present(picker, animated: true)
-    }
+    self.activePickerCoordinator = coordinator
+    picker.delegate = coordinator
+    picker.presentationController?.delegate = coordinator
+    presenter.present(picker, animated: true)
   }
 
   public func definition() -> ModuleDefinition {
@@ -231,31 +280,57 @@ public class NativeFileModule: Module {
         .replacingOccurrences(of: "/", with: "_")
       let resolvedName = safeName.isEmpty ? "backup.zip" : safeName
 
-      self.presentPicker(types: [.folder], asCopy: false, promise: promise) { folderURL in
+      self.presentPicker(types: [.folder], asCopy: false, promise: promise) { urls in
+        guard let folderURL = urls.first else {
+          throw NSError(domain: "NativeFile", code: 1, userInfo: [NSLocalizedDescriptionKey: "No folder selected"])
+        }
         let fileURL = folderURL.appendingPathComponent(resolvedName)
         if !FileManager.default.fileExists(atPath: fileURL.path) {
           FileManager.default.createFile(atPath: fileURL.path, contents: Data(), attributes: nil)
         }
         return fileURL.absoluteString
       }
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("pickDocument") { (mimeType: String, promise: Promise) in
       let types = self.contentTypes(for: mimeType)
-      self.presentPicker(types: types, asCopy: false, promise: promise) { url in
-        url.absoluteString
+      self.presentPicker(types: types, asCopy: false, promise: promise) { urls in
+        urls.first?.absoluteString ?? ""
       }
-    }
+    }.runOnQueue(.main)
+
+    AsyncFunction("pickDocuments") { (mimeType: String, allowMultiple: Bool, promise: Promise) in
+      let types = self.contentTypes(for: mimeType)
+      self.presentPicker(types: types, asCopy: false, allowMultiple: allowMultiple, promise: promise) { urls in
+        urls.map { url in
+          let attrs = (try? SecurityScopedBookmarkStore.withAccess(to: url) { accessedURL in
+            try? FileManager.default.attributesOfItem(atPath: accessedURL.path)
+          }) ?? nil
+          let size = (attrs?[.size] as? NSNumber)?.doubleValue ?? 0
+          return [
+            "name": url.lastPathComponent,
+            "path": url.standardizedFileURL.path,
+            "uri": url.absoluteString,
+            "relativePath": url.lastPathComponent,
+            "size": size,
+            "modifiedAt": Date().timeIntervalSince1970 * 1000.0
+          ]
+        }
+      }
+    }.runOnQueue(.main)
 
     AsyncFunction("pickDirectory") { (promise: Promise) in
-      self.presentPicker(types: [.folder], asCopy: false, promise: promise) { folderURL in
+      self.presentPicker(types: [.folder], asCopy: false, promise: promise) { urls in
+        guard let folderURL = urls.first else {
+          throw NSError(domain: "NativeFile", code: 1, userInfo: [NSLocalizedDescriptionKey: "No folder selected"])
+        }
         let name = folderURL.lastPathComponent
         return [
           "uri": folderURL.absoluteString,
           "name": name.isEmpty ? "Selected folder" : name
         ]
       }
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("writeFile") { (path: String, content: String, promise: Promise) in
       DispatchQueue.global(qos: .userInitiated).async {
