@@ -5,7 +5,14 @@ import UniformTypeIdentifiers
 
 private enum SecurityScopedBookmarkStore {
   static let defaultsKey = "lnreader.securityScopedBookmarks"
-  private static let lock = NSLock()
+
+  private static func canonicalPath(for url: URL) -> String {
+    url.resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
+  private static func normalizedKey(_ key: String) -> String {
+    key.hasSuffix("/") && key.count > 1 ? String(key.dropLast()) : key
+  }
 
   static func save(url: URL) {
     let didAccess = url.startAccessingSecurityScopedResource()
@@ -26,30 +33,34 @@ private enum SecurityScopedBookmarkStore {
     guard let data else {
       return
     }
-    lock.lock()
-    defer { lock.unlock() }
+    let key = canonicalPath(for: url)
+    objc_sync_enter(UserDefaults.standard)
     var dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
-    dict[url.standardizedFileURL.path] = data
+    dict[key] = data
     UserDefaults.standard.set(dict, forKey: defaultsKey)
+    objc_sync_exit(UserDefaults.standard)
   }
 
   static func withAccess<T>(to url: URL, _ work: (URL) throws -> T) throws -> T {
-    let targetPath = url.standardizedFileURL.path
+    let canonicalTarget = canonicalPath(for: url)
+    let rawTarget = url.standardizedFileURL.path
     var matchedKey: String?
     var matchedData: Data?
 
-    lock.lock()
+    objc_sync_enter(UserDefaults.standard)
     let dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
     for (key, data) in dict {
-      let normalizedKey = key.hasSuffix("/") ? String(key.dropLast()) : key
-      if targetPath == normalizedKey || targetPath.hasPrefix(normalizedKey + "/") {
-        if matchedKey == nil || normalizedKey.count > matchedKey!.count {
+      let normKey = normalizedKey(key)
+      let matchesCanonical = canonicalTarget == normKey || canonicalTarget.hasPrefix(normKey + "/")
+      let matchesRaw = rawTarget == normKey || rawTarget.hasPrefix(normKey + "/")
+      if matchesCanonical || matchesRaw {
+        if matchedKey == nil || normKey.count > normalizedKey(matchedKey!).count {
           matchedKey = key
           matchedData = data
         }
       }
     }
-    lock.unlock()
+    objc_sync_exit(UserDefaults.standard)
 
     var bookmarkedURL: URL?
     if let data = matchedData {
@@ -62,16 +73,21 @@ private enum SecurityScopedBookmarkStore {
       ) {
         bookmarkedURL = resolved
         if isStale, let key = matchedKey,
-           let refreshed = try? resolved.bookmarkData(
+           let refreshed = (try? resolved.bookmarkData(
+             options: .minimalBookmark,
+             includingResourceValuesForKeys: nil,
+             relativeTo: nil
+           )) ?? (try? resolved.bookmarkData(
              options: [],
              includingResourceValuesForKeys: nil,
              relativeTo: nil
-           ) {
-          lock.lock()
+           )) {
+          objc_sync_enter(UserDefaults.standard)
           var updated = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
           updated[key] = refreshed
+          updated[canonicalPath(for: resolved)] = refreshed
           UserDefaults.standard.set(updated, forKey: defaultsKey)
-          lock.unlock()
+          objc_sync_exit(UserDefaults.standard)
         }
       }
     }
@@ -90,8 +106,8 @@ private enum SecurityScopedBookmarkStore {
     let resolvedTarget: URL
     if let bookmarkedURL,
        let matchedKey {
-      let normalizedKey = matchedKey.hasSuffix("/") ? String(matchedKey.dropLast()) : matchedKey
-      if targetPath == normalizedKey {
+      let normKey = normalizedKey(matchedKey)
+      if canonicalTarget == normKey || rawTarget == normKey {
         resolvedTarget = bookmarkedURL
       } else {
         resolvedTarget = url
@@ -150,14 +166,40 @@ public class NativeFileModule: Module {
 
   private func resolveURL(from pathOrUri: String) -> URL {
     if pathOrUri.hasPrefix("file://") {
-      if let url = URL(string: pathOrUri), url.isFileURL {
-        return url
+      let withoutScheme: String
+      if pathOrUri.hasPrefix("file://localhost/") {
+        withoutScheme = String(pathOrUri.dropFirst("file://localhost".count))
+      } else {
+        withoutScheme = String(pathOrUri.dropFirst("file://".count))
       }
-      let stripped = String(pathOrUri.dropFirst("file://".count))
-      let decoded = stripped.removingPercentEncoding ?? stripped
+      let decoded = withoutScheme.removingPercentEncoding ?? withoutScheme
+      if let url = URL(string: pathOrUri), url.isFileURL {
+        if url.fragment == nil && url.query == nil {
+          return url
+        }
+        if FileManager.default.fileExists(atPath: decoded) {
+          return URL(fileURLWithPath: decoded)
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+          return url
+        }
+      }
       return URL(fileURLWithPath: decoded)
     }
     return URL(fileURLWithPath: pathOrUri)
+  }
+
+  private func fileErrorCode(for error: Error) -> String {
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain &&
+        (nsError.code == NSFileReadNoPermissionError || nsError.code == NSFileWriteNoPermissionError) {
+      return "EACCES"
+    }
+    if nsError.domain == NSPOSIXErrorDomain &&
+        (nsError.code == Int(EACCES) || nsError.code == Int(EPERM)) {
+      return "EACCES"
+    }
+    return "EIO"
   }
 
   private func topViewController() -> UIViewController? {
@@ -303,17 +345,23 @@ public class NativeFileModule: Module {
       let types = self.contentTypes(for: mimeType)
       self.presentPicker(types: types, asCopy: false, allowMultiple: allowMultiple, promise: promise) { urls in
         urls.map { url in
-          let attrs = (try? SecurityScopedBookmarkStore.withAccess(to: url) { accessedURL in
-            try? FileManager.default.attributesOfItem(atPath: accessedURL.path)
-          }) ?? nil
-          let size = (attrs?[.size] as? NSNumber)?.doubleValue ?? 0
+          let meta: (size: Double, modifiedAt: Double) = (try? SecurityScopedBookmarkStore.withAccess(to: url) { accessedURL in
+            let values = try? accessedURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let attrs = try? FileManager.default.attributesOfItem(atPath: accessedURL.path)
+            let size = values?.fileSize.map(Double.init)
+              ?? (attrs?[.size] as? NSNumber)?.doubleValue
+              ?? 0
+            let modDate = values?.contentModificationDate ?? (attrs?[.modificationDate] as? Date)
+            let modifiedAt = (modDate?.timeIntervalSince1970 ?? 0) * 1000.0
+            return (size, modifiedAt)
+          }) ?? (0, 0)
           return [
             "name": url.lastPathComponent,
-            "path": url.standardizedFileURL.path,
+            "path": url.resolvingSymlinksInPath().standardizedFileURL.path,
             "uri": url.absoluteString,
             "relativePath": url.lastPathComponent,
-            "size": size,
-            "modifiedAt": Date().timeIntervalSince1970 * 1000.0
+            "size": meta.size,
+            "modifiedAt": meta.modifiedAt
           ]
         }
       }
@@ -345,7 +393,7 @@ public class NativeFileModule: Module {
           }
           promise.resolve(nil)
         } catch {
-          promise.reject("EWRITE", "Failed to write '\(path)': \(error.localizedDescription)")
+          promise.reject(self.fileErrorCode(for: error), "Failed to write '\(path)': \(error.localizedDescription)")
         }
       }
     }
@@ -408,19 +456,26 @@ public class NativeFileModule: Module {
           try SecurityScopedBookmarkStore.withAccess(to: sourceURL) { src in
             try SecurityScopedBookmarkStore.withAccess(to: destURL) { dst in
               let fm = FileManager.default
+              guard fm.fileExists(atPath: src.path) else {
+                throw NSError(domain: "NativeFile", code: 2, userInfo: [NSLocalizedDescriptionKey: "Source file not found: '\(sourcePath)'"])
+              }
               let parent = dst.deletingLastPathComponent()
               if !fm.fileExists(atPath: parent.path) {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
               }
+              let stagingURL = parent.appendingPathComponent(".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
+              defer { try? fm.removeItem(at: stagingURL) }
+              try fm.copyItem(at: src, to: stagingURL)
               if fm.fileExists(atPath: dst.path) {
-                try fm.removeItem(at: dst)
+                _ = try fm.replaceItemAt(dst, withItemAt: stagingURL)
+              } else {
+                try fm.moveItem(at: stagingURL, to: dst)
               }
-              try fm.copyItem(at: src, to: dst)
             }
           }
           promise.resolve(nil)
         } catch {
-          promise.reject("ECOPY", "Failed to copy '\(sourcePath)' to '\(destPath)': \(error.localizedDescription)")
+          promise.reject(self.fileErrorCode(for: error), "Failed to copy '\(sourcePath)' to '\(destPath)': \(error.localizedDescription)")
         }
       }
     }
@@ -481,19 +536,27 @@ public class NativeFileModule: Module {
           try SecurityScopedBookmarkStore.withAccess(to: sourceURL) { src in
             try SecurityScopedBookmarkStore.withAccess(to: destURL) { dst in
               let fm = FileManager.default
+              guard fm.fileExists(atPath: src.path) else {
+                throw NSError(domain: "NativeFile", code: 2, userInfo: [NSLocalizedDescriptionKey: "Source file not found: '\(sourcePath)'"])
+              }
               let parent = dst.deletingLastPathComponent()
               if !fm.fileExists(atPath: parent.path) {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
               }
               if fm.fileExists(atPath: dst.path) {
-                try fm.removeItem(at: dst)
+                let stagingURL = parent.appendingPathComponent(".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
+                defer { try? fm.removeItem(at: stagingURL) }
+                try fm.copyItem(at: src, to: stagingURL)
+                _ = try fm.replaceItemAt(dst, withItemAt: stagingURL)
+                try fm.removeItem(at: src)
+              } else {
+                try fm.moveItem(at: src, to: dst)
               }
-              try fm.moveItem(at: src, to: dst)
             }
           }
           promise.resolve(nil)
         } catch {
-          promise.reject("EMOVE", "Failed to move '\(sourcePath)' to '\(destPath)': \(error.localizedDescription)")
+          promise.reject(self.fileErrorCode(for: error), "Failed to move '\(sourcePath)' to '\(destPath)': \(error.localizedDescription)")
         }
       }
     }
@@ -525,7 +588,7 @@ public class NativeFileModule: Module {
           }
           promise.resolve(nil)
         } catch {
-          promise.reject("EMKDIR", error.localizedDescription)
+          promise.reject(self.fileErrorCode(for: error), error.localizedDescription)
         }
       }
     }
@@ -542,7 +605,7 @@ public class NativeFileModule: Module {
           }
           promise.resolve(nil)
         } catch {
-          promise.reject("EUNLINK", error.localizedDescription)
+          promise.reject(self.fileErrorCode(for: error), error.localizedDescription)
         }
       }
     }
@@ -588,13 +651,14 @@ public class NativeFileModule: Module {
             }
 
             var results: [[String: Any]] = []
-            let rootPath = accessedRoot.standardizedFileURL.path
+            let canonicalRoot = accessedRoot.resolvingSymlinksInPath().standardizedFileURL
+            let rootPath = canonicalRoot.path
             let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
             if recursive {
               let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
               guard let enumerator = fm.enumerator(
-                at: accessedRoot,
+                at: canonicalRoot,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles]
               ) else {
@@ -609,7 +673,8 @@ public class NativeFileModule: Module {
                 if !allowed.isEmpty && !allowed.contains(ext) {
                   continue
                 }
-                let fullPath = fileURL.standardizedFileURL.path
+                let canonicalFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
+                let fullPath = canonicalFile.path
                 let relPath = fullPath.hasPrefix(rootPrefix)
                   ? String(fullPath.dropFirst(rootPrefix.count))
                   : fileURL.lastPathComponent
@@ -618,7 +683,7 @@ public class NativeFileModule: Module {
                 results.append([
                   "name": fileURL.lastPathComponent,
                   "path": fullPath,
-                  "uri": fileURL.absoluteString,
+                  "uri": canonicalFile.absoluteString,
                   "relativePath": relPath,
                   "size": size,
                   "modifiedAt": modifiedAt
@@ -626,7 +691,7 @@ public class NativeFileModule: Module {
               }
             } else {
               let children = try fm.contentsOfDirectory(
-                at: accessedRoot,
+                at: canonicalRoot,
                 includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
               )
@@ -639,13 +704,14 @@ public class NativeFileModule: Module {
                 if !allowed.isEmpty && !allowed.contains(ext) {
                   continue
                 }
-                let fullPath = fileURL.standardizedFileURL.path
+                let canonicalFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
+                let fullPath = canonicalFile.path
                 let size = Double(values?.fileSize ?? 0)
                 let modifiedAt = (values?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000.0
                 results.append([
                   "name": fileURL.lastPathComponent,
                   "path": fullPath,
-                  "uri": fileURL.absoluteString,
+                  "uri": canonicalFile.absoluteString,
                   "relativePath": fileURL.lastPathComponent,
                   "size": size,
                   "modifiedAt": modifiedAt

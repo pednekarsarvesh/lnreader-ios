@@ -13,6 +13,17 @@ const EPUB_DOCUMENT_TYPE = {
   LSItemContentTypes: ['org.idpf.epub-container'],
 };
 
+const writeFileBreakingHardlinks = (filePath, contents) => {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') {
+      throw error;
+    }
+  }
+  fs.writeFileSync(filePath, contents, 'utf8');
+};
+
 const patchOpSqliteForRn88 = projectRoot => {
   const opSqlitePath = path.join(
     projectRoot,
@@ -31,19 +42,27 @@ const patchOpSqliteForRn88 = projectRoot => {
     return;
   }
 
-  if (!contents.includes('OPSQLiteRuntime')) {
-    contents = contents.replace(
-      '@implementation OPSQLite',
-      '// RN 0.88 drops RCTCxxBridge; bridgeless _bridge still responds to -runtime\n@interface RCTBridge (OPSQLiteRuntime)\n- (void *)runtime;\n@end\n\n@implementation OPSQLite',
-    );
+  const runtimeBridgePattern =
+    /RCTCxxBridge \*cxxBridge = \(RCTCxxBridge \*\)_bridge;\r?\n\s*if \(cxxBridge == nil\) \{\r?\n\s*return @false;\r?\n\s*\}\r?\n\r?\n\s*auto jsiRuntime = \(facebook::jsi::Runtime \*\)cxxBridge\.runtime;/;
+  if (!runtimeBridgePattern.test(contents)) {
+    return;
   }
 
-  contents = contents.replace(
-    /RCTCxxBridge \*cxxBridge = \(RCTCxxBridge \*\)_bridge;\r?\n\s*if \(cxxBridge == nil\) \{\r?\n\s*return @false;\r?\n\s*\}\r?\n\r?\n\s*auto jsiRuntime = \(facebook::jsi::Runtime \*\)cxxBridge\.runtime;/,
-    'if (_bridge == nil) {\n    return @false;\n  }\n\n  auto jsiRuntime = (facebook::jsi::Runtime *)[_bridge runtime];',
-  );
+  const updated = contents
+    .replace(
+      '@implementation OPSQLite',
+      contents.includes('OPSQLiteRuntime')
+        ? '@implementation OPSQLite'
+        : '// RN 0.88 drops RCTCxxBridge; bridgeless _bridge still responds to -runtime\n@interface RCTBridge (OPSQLiteRuntime)\n- (void *)runtime;\n@end\n\n@implementation OPSQLite',
+    )
+    .replace(
+      runtimeBridgePattern,
+      'if (_bridge == nil || ![_bridge respondsToSelector:@selector(runtime)]) {\n    return @false;\n  }\n\n  auto jsiRuntime = (facebook::jsi::Runtime *)[_bridge runtime];',
+    );
 
-  fs.writeFileSync(opSqlitePath, contents, 'utf8');
+  if (updated !== contents) {
+    writeFileBreakingHardlinks(opSqlitePath, updated);
+  }
 };
 
 const patchExpoModulesJsiForSwift62 = projectRoot => {
@@ -63,7 +82,10 @@ const patchExpoModulesJsiForSwift62 = projectRoot => {
   }
 
   let contents = fs.readFileSync(jsObjectPath, 'utf8');
-  if (contents.includes('UncheckedSendable(slot)')) {
+  if (
+    contents.includes('UncheckedSendable(slot)') ||
+    contents.includes('nonisolated(unsafe) let slot')
+  ) {
     return;
   }
 
@@ -85,15 +107,81 @@ const patchExpoModulesJsiForSwift62 = projectRoot => {
     ].join('\n'),
   );
 
-  fs.writeFileSync(jsObjectPath, contents, 'utf8');
+  writeFileBreakingHardlinks(jsObjectPath, contents);
+};
+
+const readReaderFontResourcePaths = projectRoot => {
+  const fontsDir = path.join(projectRoot, 'assets', 'reader', 'fonts');
+  if (!fs.existsSync(fontsDir)) {
+    return [];
+  }
+  return fs
+    .readdirSync(fontsDir)
+    .filter(name => /\.(ttf|otf)$/i.test(name))
+    .sort()
+    .map(name => `reader-assets/fonts/${name}`);
+};
+
+const readPlistStringValue = (plistContents, key) => {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `<key>${escapedKey}</key>\\s*<string>([^<]+)</string>`,
+  );
+  const match = plistContents.match(pattern);
+  return match ? match[1].trim() : null;
+};
+
+const applyOptionalGoogleSignInPlist = (infoPlist, projectRoot) => {
+  const plistCandidates = [
+    path.join(projectRoot, 'GoogleService-Info.plist'),
+    path.join(projectRoot, 'ios', 'GoogleService-Info.plist'),
+  ];
+  const googlePlistPath = plistCandidates.find(candidate =>
+    fs.existsSync(candidate),
+  );
+  if (!googlePlistPath) {
+    return;
+  }
+
+  const contents = fs.readFileSync(googlePlistPath, 'utf8');
+  const clientId = readPlistStringValue(contents, 'CLIENT_ID');
+  const reversedClientId = readPlistStringValue(contents, 'REVERSED_CLIENT_ID');
+
+  if (clientId && !infoPlist.GIDClientID) {
+    infoPlist.GIDClientID = clientId;
+  }
+  if (reversedClientId) {
+    const existingUrlTypes = Array.isArray(infoPlist.CFBundleURLTypes)
+      ? infoPlist.CFBundleURLTypes
+      : [];
+    const hasReversedScheme = existingUrlTypes.some(
+      entry =>
+        Array.isArray(entry?.CFBundleURLSchemes) &&
+        entry.CFBundleURLSchemes.includes(reversedClientId),
+    );
+    if (!hasReversedScheme) {
+      infoPlist.CFBundleURLTypes = [
+        ...existingUrlTypes,
+        {
+          CFBundleURLSchemes: [reversedClientId],
+        },
+      ];
+    }
+  }
 };
 
 const withIosCustomizations = config => {
   config = withInfoPlist(config, modConfig => {
     const infoPlist = modConfig.modResults;
+    const projectRoot = modConfig.modRequest.projectRoot;
 
     infoPlist.UIFileSharingEnabled = true;
     infoPlist.LSSupportsOpeningDocumentsInPlace = true;
+
+    if (!infoPlist.NSFaceIDUsageDescription) {
+      infoPlist.NSFaceIDUsageDescription =
+        'Allow LNReader to unlock your library with Face ID.';
+    }
 
     const ats =
       typeof infoPlist.NSAppTransportSecurity === 'object' &&
@@ -104,6 +192,39 @@ const withIosCustomizations = config => {
       ...ats,
       NSAllowsArbitraryLoads: true,
     };
+
+    const existingModes = Array.isArray(infoPlist.UIBackgroundModes)
+      ? infoPlist.UIBackgroundModes
+      : [];
+    const requiredModes = ['audio', 'fetch', 'processing'];
+    infoPlist.UIBackgroundModes = [
+      ...new Set([...existingModes, ...requiredModes]),
+    ];
+
+    const bundleId =
+      modConfig.ios?.bundleIdentifier || 'com.rajarsheechatterjee.LNReader';
+    const existingBgIdentifiers = Array.isArray(
+      infoPlist.BGTaskSchedulerPermittedIdentifiers,
+    )
+      ? infoPlist.BGTaskSchedulerPermittedIdentifiers
+      : [];
+    infoPlist.BGTaskSchedulerPermittedIdentifiers = [
+      ...new Set([
+        ...existingBgIdentifiers,
+        `${bundleId}.libraryUpdate`,
+        `${bundleId}.automaticBackup`,
+      ]),
+    ];
+
+    const readerFonts = readReaderFontResourcePaths(projectRoot);
+    if (readerFonts.length > 0) {
+      const existingFonts = Array.isArray(infoPlist.UIAppFonts)
+        ? infoPlist.UIAppFonts
+        : [];
+      infoPlist.UIAppFonts = [...new Set([...existingFonts, ...readerFonts])];
+    }
+
+    applyOptionalGoogleSignInPlist(infoPlist, projectRoot);
 
     const existingTypes = Array.isArray(infoPlist.CFBundleDocumentTypes)
       ? infoPlist.CFBundleDocumentTypes

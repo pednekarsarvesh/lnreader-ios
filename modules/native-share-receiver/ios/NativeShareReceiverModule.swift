@@ -6,8 +6,26 @@ public class NativeShareReceiverModule: Module {
   private var textObserver: NSObjectProtocol?
 
   private func resolveURL(from source: String) -> URL {
-    if source.hasPrefix("file://"), let url = URL(string: source), url.isFileURL {
-      return url
+    if source.hasPrefix("file://") {
+      let withoutScheme: String
+      if source.hasPrefix("file://localhost/") {
+        withoutScheme = String(source.dropFirst("file://localhost".count))
+      } else {
+        withoutScheme = String(source.dropFirst("file://".count))
+      }
+      let decoded = withoutScheme.removingPercentEncoding ?? withoutScheme
+      if let url = URL(string: source), url.isFileURL {
+        if url.fragment == nil && url.query == nil {
+          return url
+        }
+        if FileManager.default.fileExists(atPath: decoded) {
+          return URL(fileURLWithPath: decoded)
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+          return url
+        }
+      }
+      return URL(fileURLWithPath: decoded)
     }
     return URL(fileURLWithPath: source)
   }
@@ -30,9 +48,8 @@ public class NativeShareReceiverModule: Module {
         forName: ShareReceiverStore.sharedTextNotification,
         object: nil,
         queue: .main
-      ) { [weak self] note in
-        if let text = note.userInfo?["text"] as? String, !text.isEmpty {
-          _ = ShareReceiverStore.shared.takeInitialSharedText()
+      ) { [weak self] _ in
+        if let text = ShareReceiverStore.shared.takeInitialSharedText(), !text.isEmpty {
           self?.sendEvent("SharedText", ["text": text])
         }
       }
@@ -77,8 +94,32 @@ public class NativeShareReceiverModule: Module {
 
       let fm = FileManager.default
       let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+      let incomingDir = caches.appendingPathComponent("incoming-epubs", isDirectory: true)
+      let canonicalSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL.path
+      let canonicalIncoming = incomingDir.resolvingSymlinksInPath().standardizedFileURL.path
       let stagedURL = caches.appendingPathComponent("opened-epub-\(UUID().uuidString).epub")
-      try fm.copyItem(at: sourceURL, to: stagedURL)
+
+      if canonicalSource.hasPrefix(canonicalIncoming + "/") {
+        try fm.moveItem(at: sourceURL, to: stagedURL)
+      } else {
+        var coordinatorError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinatorError) { coordinatedURL in
+          do {
+            try fm.copyItem(at: coordinatedURL, to: stagedURL)
+          } catch {
+            copyError = error
+          }
+        }
+        if let coordinatorError {
+          throw coordinatorError
+        }
+        if let copyError {
+          throw copyError
+        }
+      }
+
       return [
         "uri": stagedURL.absoluteString,
         "filename": cleanName

@@ -145,6 +145,7 @@ export const LibraryView: React.FC<Props> = ({
         <RefreshControl
           refreshing={false}
           onRefresh={onRefresh}
+          tintColor={theme.primary}
           colors={[theme.onPrimary]}
           progressBackgroundColor={theme.primary}
         />

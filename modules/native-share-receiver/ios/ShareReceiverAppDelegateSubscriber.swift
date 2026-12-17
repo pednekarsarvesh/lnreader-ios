@@ -28,12 +28,24 @@ final class ShareReceiverStore {
       try? fm.createDirectory(at: incomingDir, withIntermediateDirectories: true)
       let originalName = url.lastPathComponent.isEmpty ? "Untitled.epub" : url.lastPathComponent
       let stagedURL = incomingDir.appendingPathComponent("\(UUID().uuidString)_\(originalName)")
-      var finalURL = url
-      if (try? fm.copyItem(at: url, to: stagedURL)) != nil {
-        finalURL = stagedURL
+
+      var coordinatorError: NSError?
+      var copied = false
+      let coordinator = NSFileCoordinator()
+      coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+        if (try? fm.copyItem(at: coordinatedURL, to: stagedURL)) != nil {
+          copied = true
+        }
       }
+      if !copied, (try? fm.copyItem(at: url, to: stagedURL)) != nil {
+        copied = true
+      }
+      guard copied else {
+        return false
+      }
+
       lock.lock()
-      pendingEpubUris.append(finalURL.absoluteString)
+      pendingEpubUris.append(stagedURL.absoluteString)
       lock.unlock()
       NotificationCenter.default.post(name: Self.epubOpenedNotification, object: nil)
       return true

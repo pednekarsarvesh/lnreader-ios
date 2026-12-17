@@ -10,6 +10,7 @@ import React, {
 } from 'react';
 import {
   ColorValue,
+  Platform,
   StyleProp,
   StyleSheet,
   Text,
@@ -361,7 +362,8 @@ function extractTextStyle(style: StyleProp<TextStyle>): TextStyle {
 
   return {
     color: flat.color ?? '#abb2bf',
-    fontFamily: flat.fontFamily ?? 'monospace',
+    fontFamily:
+      flat.fontFamily ?? (Platform.OS === 'ios' ? 'Menlo' : 'monospace'),
     fontSize: typeof flat.fontSize === 'number' ? flat.fontSize : FONT_SIZE,
     fontStyle: flat.fontStyle,
     fontWeight: flat.fontWeight,

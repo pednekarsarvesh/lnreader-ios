@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { useTheme } from '@hooks/persisted';
 import { useAppSettings } from '@hooks/persisted/useSettings';
 import { getString } from '@i18n/translations';
@@ -212,7 +212,7 @@ const styles = StyleSheet.create({
   fontStyle: {
     fontSize: FONT_SIZE,
     lineHeight: LINE_HEIGHT,
-    fontFamily: 'monospace',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     margin: 0,
     marginBottom: 0,
     marginTop: 0,

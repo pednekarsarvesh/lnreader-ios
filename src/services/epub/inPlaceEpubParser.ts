@@ -2,6 +2,175 @@ import { load } from 'cheerio';
 
 export const IN_PLACE_CHAPTER_PREFIX = 'in-place://';
 
+const VOID_HTML_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+
+const FOREIGN_CONTAINER_TAGS = new Set(['svg', 'math']);
+
+export const toSafeFileUri = (pathOrUri: string): string => {
+  if (!pathOrUri) {
+    return pathOrUri;
+  }
+  if (/^(?:https?|content|data):/i.test(pathOrUri)) {
+    return pathOrUri;
+  }
+  if (pathOrUri.startsWith('file://')) {
+    const rawPath = safeDecodeUriComponent(pathOrUri.slice('file://'.length));
+    return encodeURI(`file://${rawPath}`)
+      .replace(/#/g, '%23')
+      .replace(/\?/g, '%3F');
+  }
+  return encodeURI(`file://${pathOrUri}`)
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F');
+};
+
+/**
+ * EPUB chapters are XHTML, where tags like `<script src="..."/>`, `<title/>`,
+ * `<div class="break"/>`, or `<a id="p1"/>` are valid self-closing elements.
+ * HTML5 parsing (`cheerio.load`) does not treat non-void tags with `/>` as
+ * self-closing, causing `<script .../>` or `<title/>` in `<head>` to swallow
+ * `<body>`. Expand non-void self-closing HTML tags before parsing.
+ */
+export const expandNonVoidSelfClosingHtmlTags = (html: string): string => {
+  if (!html || !html.includes('/>')) {
+    return html;
+  }
+  let out = '';
+  let i = 0;
+  let foreignDepth = 0;
+  const len = html.length;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      out += html.slice(i);
+      break;
+    }
+    if (lt > i) {
+      out += html.slice(i, lt);
+      i = lt;
+    }
+
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      const stop = end === -1 ? len : end + 3;
+      out += html.slice(i, stop);
+      i = stop;
+      continue;
+    }
+
+    if (html.startsWith('<![CDATA[', i)) {
+      const end = html.indexOf(']]>', i + 9);
+      const stop = end === -1 ? len : end + 3;
+      out += html.slice(i, stop);
+      i = stop;
+      continue;
+    }
+
+    const nextChar = html[i + 1];
+    if (!nextChar || (nextChar !== '/' && !/[a-zA-Z]/.test(nextChar))) {
+      out += '<';
+      i += 1;
+      continue;
+    }
+
+    const isClosing = nextChar === '/';
+    const nameStart = i + (isClosing ? 2 : 1);
+    let nameEnd = nameStart;
+    while (nameEnd < len && /[a-zA-Z0-9:_-]/.test(html[nameEnd])) {
+      nameEnd++;
+    }
+    if (nameEnd === nameStart) {
+      out += '<';
+      i += 1;
+      continue;
+    }
+    const tagName = html.slice(nameStart, nameEnd);
+    const tagLower = tagName.toLowerCase();
+
+    let pos = nameEnd;
+    let quote: string | null = null;
+    while (pos < len) {
+      const ch = html[pos];
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      pos++;
+    }
+
+    if (pos >= len) {
+      out += html.slice(i);
+      break;
+    }
+
+    const rawTag = html.slice(i, pos + 1);
+    const innerBeforeGt = html.slice(nameEnd, pos);
+    const trimmedInner = innerBeforeGt.replace(/\s+$/, '');
+    const isSelfClosing = !isClosing && trimmedInner.endsWith('/');
+
+    if (isClosing) {
+      if (FOREIGN_CONTAINER_TAGS.has(tagLower) && foreignDepth > 0) {
+        foreignDepth--;
+      }
+      out += rawTag;
+      i = pos + 1;
+      continue;
+    }
+
+    if (isSelfClosing) {
+      const shouldExpand = foreignDepth === 0 && !VOID_HTML_TAGS.has(tagLower);
+      if (shouldExpand) {
+        const attrsWithoutSlash = trimmedInner.slice(0, -1).replace(/\s+$/, '');
+        out += `<${tagName}${attrsWithoutSlash}></${tagName}>`;
+      } else {
+        out += rawTag;
+      }
+      i = pos + 1;
+      continue;
+    }
+
+    if (FOREIGN_CONTAINER_TAGS.has(tagLower)) {
+      foreignDepth++;
+    }
+    out += rawTag;
+    i = pos + 1;
+
+    if (tagLower === 'script' || tagLower === 'style') {
+      const closePattern = new RegExp(`</${tagLower}\\s*>`, 'i');
+      const rest = html.slice(i);
+      const match = closePattern.exec(rest);
+      if (match) {
+        const closeEnd = i + match.index + match[0].length;
+        out += html.slice(i, closeEnd);
+        i = closeEnd;
+      }
+    }
+  }
+
+  return out;
+};
+
 export interface ParsedOpfManifestItem {
   id: string;
   href: string;
@@ -183,13 +352,28 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
     }
   });
 
+  const isImageManifestItem = (item?: ParsedOpfManifestItem): boolean =>
+    Boolean(
+      item &&
+      (item.mediaType.toLowerCase().startsWith('image/') ||
+        (!item.mediaType &&
+          /\.(?:jpe?g|png|webp|gif|svg|bmp|avif)$/i.test(item.href))),
+    );
+
   const manifestItems = Object.values(manifestById);
+  const metaCoverItem = coverIdFromMeta
+    ? manifestById[coverIdFromMeta]
+    : undefined;
   const coverItem =
-    (coverIdFromMeta && manifestById[coverIdFromMeta]) ||
-    manifestItems.find(item => item.properties.includes('cover-image')) ||
+    (isImageManifestItem(metaCoverItem) ? metaCoverItem : undefined) ||
     manifestItems.find(
       item =>
-        item.mediaType.startsWith('image/') &&
+        item.properties.includes('cover-image') &&
+        (!item.mediaType || item.mediaType.toLowerCase().startsWith('image/')),
+    ) ||
+    manifestItems.find(
+      item =>
+        item.mediaType.toLowerCase().startsWith('image/') &&
         /cover/i.test(`${item.id} ${item.href}`),
     );
 
@@ -304,14 +488,140 @@ export interface ChapterAssetDependencies {
   imagePaths: string[];
 }
 
+export interface CssAssetDependencies {
+  importPaths: string[];
+  assetPaths: string[];
+}
+
 const isExternalOrDataUri = (value: string): boolean =>
   /^(?:https?:|data:|mailto:|tel:|file:|javascript:|#)/i.test(value.trim());
+
+const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+const CSS_IMPORT_RE =
+  /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)|"([^"]+)"|'([^']+)')[^;]*;?/gi;
+const CSS_URL_RE = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+
+export const extractCssDependencies = (
+  cssText: string,
+  cssEntryPath: string,
+): CssAssetDependencies => {
+  const cleanCss = cssText.replace(CSS_COMMENT_RE, ' ');
+  const importSet = new Set<string>();
+  const assetSet = new Set<string>();
+
+  const cssWithoutImports = cleanCss.replace(
+    CSS_IMPORT_RE,
+    (_match, u1, u2, u3, u4, u5) => {
+      const rawUrl = (u1 ?? u2 ?? u3 ?? u4 ?? u5 ?? '').trim();
+      if (rawUrl && !isExternalOrDataUri(rawUrl)) {
+        importSet.add(resolveZipRelativePath(cssEntryPath, rawUrl));
+      }
+      return ' ';
+    },
+  );
+
+  let match: RegExpExecArray | null;
+  CSS_URL_RE.lastIndex = 0;
+  while ((match = CSS_URL_RE.exec(cssWithoutImports)) !== null) {
+    const rawUrl = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+    if (rawUrl && !isExternalOrDataUri(rawUrl)) {
+      assetSet.add(resolveZipRelativePath(cssEntryPath, rawUrl));
+    }
+  }
+
+  return {
+    importPaths: Array.from(importSet),
+    assetPaths: Array.from(assetSet),
+  };
+};
+
+export const rewriteCssUrls = (
+  cssText: string,
+  cssEntryPath: string,
+  assetUriByEntryPath: Record<string, string>,
+  stripImports = true,
+): string => {
+  const body = stripImports ? cssText.replace(CSS_IMPORT_RE, '') : cssText;
+  return body.replace(CSS_URL_RE, (full, u1, u2, u3) => {
+    const rawUrl = (u1 ?? u2 ?? u3 ?? '').trim();
+    if (!rawUrl || isExternalOrDataUri(rawUrl)) {
+      return full;
+    }
+    const resolved = resolveZipRelativePath(cssEntryPath, rawUrl);
+    const localUri = assetUriByEntryPath[resolved];
+    return localUri ? `url('${localUri}')` : full;
+  });
+};
+
+const splitSrcsetCandidates = (srcset: string): string[] => {
+  const candidates: string[] = [];
+  let start = 0;
+  const len = srcset.length;
+  while (start < len) {
+    while (start < len && (srcset[start] === ',' || /\s/.test(srcset[start]))) {
+      start++;
+    }
+    if (start >= len) {
+      break;
+    }
+    if (/^data:/i.test(srcset.slice(start))) {
+      const firstComma = srcset.indexOf(',', start);
+      if (firstComma === -1) {
+        candidates.push(srcset.slice(start).trim());
+        break;
+      }
+      const nextComma = srcset.indexOf(',', firstComma + 1);
+      if (nextComma === -1) {
+        candidates.push(srcset.slice(start).trim());
+        break;
+      }
+      candidates.push(srcset.slice(start, nextComma).trim());
+      start = nextComma + 1;
+      continue;
+    }
+    const comma = srcset.indexOf(',', start);
+    if (comma === -1) {
+      candidates.push(srcset.slice(start).trim());
+      break;
+    }
+    candidates.push(srcset.slice(start, comma).trim());
+    start = comma + 1;
+  }
+  return candidates.filter(Boolean);
+};
+
+export const extractSrcsetUrls = (srcset: string): string[] =>
+  splitSrcsetCandidates(srcset)
+    .map(candidate => candidate.split(/\s+/)[0] ?? '')
+    .filter(url => Boolean(url) && !isExternalOrDataUri(url));
+
+const rewriteSrcsetAttr = (
+  srcset: string,
+  baseEntryPath: string,
+  uriByEntryPath: Record<string, string>,
+): string =>
+  splitSrcsetCandidates(srcset)
+    .map(candidate => {
+      const parts = candidate.split(/\s+/);
+      const rawUrl = parts[0] ?? '';
+      if (!rawUrl || isExternalOrDataUri(rawUrl)) {
+        return candidate;
+      }
+      const resolved = resolveZipRelativePath(baseEntryPath, rawUrl);
+      const localUri = uriByEntryPath[resolved];
+      if (!localUri) {
+        return candidate;
+      }
+      parts[0] = localUri;
+      return parts.join(' ');
+    })
+    .join(', ');
 
 export const extractChapterDependencies = (
   rawHtml: string,
   chapterEntryPath: string,
 ): ChapterAssetDependencies => {
-  const $ = load(rawHtml);
+  const $ = load(expandNonVoidSelfClosingHtmlTags(rawHtml));
   const cssSet = new Set<string>();
   const imgSet = new Set<string>();
 
@@ -338,10 +648,45 @@ export const extractChapterDependencies = (
     }
   });
 
+  $('img[srcset], source[srcset]').each((_, el) => {
+    const srcset = $(el).attr('srcset')?.trim();
+    if (!srcset) {
+      return;
+    }
+    for (const url of extractSrcsetUrls(srcset)) {
+      imgSet.add(resolveZipRelativePath(chapterEntryPath, url));
+    }
+  });
+
   $('image').each((_, el) => {
     const href = ($(el).attr('href') ?? $(el).attr('xlink:href'))?.trim();
     if (href && !isExternalOrDataUri(href)) {
       imgSet.add(resolveZipRelativePath(chapterEntryPath, href));
+    }
+  });
+
+  $('style').each((_, el) => {
+    const cssText = $(el).html();
+    if (!cssText) {
+      return;
+    }
+    const cssDeps = extractCssDependencies(cssText, chapterEntryPath);
+    for (const imp of cssDeps.importPaths) {
+      cssSet.add(imp);
+    }
+    for (const asset of cssDeps.assetPaths) {
+      imgSet.add(asset);
+    }
+  });
+
+  $('[style]').each((_, el) => {
+    const inlineCss = $(el).attr('style');
+    if (!inlineCss) {
+      return;
+    }
+    const cssDeps = extractCssDependencies(inlineCss, chapterEntryPath);
+    for (const asset of cssDeps.assetPaths) {
+      imgSet.add(asset);
     }
   });
 
@@ -362,7 +707,7 @@ export const rewriteInPlaceChapterHtml = ({
   cssBlocks: string[];
   imageUriByEntryPath: Record<string, string>;
 }): string => {
-  const $ = load(rawHtml);
+  const $ = load(expandNonVoidSelfClosingHtmlTags(rawHtml));
 
   $('script, iframe, object, embed, base, link[rel*="stylesheet"]').remove();
 
@@ -390,6 +735,17 @@ export const rewriteInPlaceChapterHtml = ({
     }
   });
 
+  $('img[srcset], source[srcset]').each((_, el) => {
+    const srcset = $(el).attr('srcset')?.trim();
+    if (!srcset) {
+      return;
+    }
+    $(el).attr(
+      'srcset',
+      rewriteSrcsetAttr(srcset, chapterEntryPath, imageUriByEntryPath),
+    );
+  });
+
   $('image').each((_, el) => {
     const rawHref = ($(el).attr('href') ?? $(el).attr('xlink:href'))?.trim();
     if (!rawHref || isExternalOrDataUri(rawHref)) {
@@ -407,16 +763,59 @@ export const rewriteInPlaceChapterHtml = ({
     }
   });
 
+  $('[style]').each((_, el) => {
+    const inlineCss = $(el).attr('style');
+    if (inlineCss) {
+      $(el).attr(
+        'style',
+        rewriteCssUrls(inlineCss, chapterEntryPath, imageUriByEntryPath, false),
+      );
+    }
+  });
+
+  const normalizedChapterEntry = normalizeZipPath(chapterEntryPath);
+  $('a[href]').each((_, el) => {
+    const href = $(el).attr('href')?.trim();
+    if (!href || isExternalOrDataUri(href)) {
+      return;
+    }
+    const resolved = resolveZipRelativePath(chapterEntryPath, href);
+    const hashIndex = href.indexOf('#');
+    const fragment = hashIndex >= 0 ? href.slice(hashIndex) : '';
+    if (resolved === normalizedChapterEntry) {
+      $(el).attr('href', fragment || '#');
+    } else {
+      $(el).attr('data-epub-href', `${resolved}${fragment}`);
+      $(el).removeAttr('href');
+    }
+  });
+
   const headStyles: string[] = [];
   $('head style').each((_, el) => {
     const text = $(el).html()?.trim();
     if (text) {
-      headStyles.push(text);
+      headStyles.push(
+        rewriteCssUrls(text, chapterEntryPath, imageUriByEntryPath, true),
+      );
+    }
+  });
+
+  $('body style').each((_, el) => {
+    const text = $(el).html()?.trim();
+    if (text) {
+      $(el).html(
+        rewriteCssUrls(
+          text,
+          chapterEntryPath,
+          imageUriByEntryPath,
+          true,
+        ).replace(/<\/style/gi, '<\\/style'),
+      );
     }
   });
 
   const combinedStyles = [...cssBlocks, ...headStyles]
-    .map(css => css.trim())
+    .map(css => css.trim().replace(/<\/style/gi, '<\\/style'))
     .filter(Boolean);
 
   const styleBlock = combinedStyles.length

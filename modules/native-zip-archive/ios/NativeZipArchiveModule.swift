@@ -4,35 +4,64 @@ import ZIPFoundation
 
 private enum ZipBookmarkStore {
   static let defaultsKey = "lnreader.securityScopedBookmarks"
-  private static let lock = NSLock()
+
+  private static func canonicalPath(for url: URL) -> String {
+    url.resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
+  private static func normalizedKey(_ key: String) -> String {
+    key.hasSuffix("/") && key.count > 1 ? String(key.dropLast()) : key
+  }
 
   static func acquireAccess(for url: URL) -> (() -> Void) {
-    let targetPath = url.standardizedFileURL.path
+    let canonicalTarget = canonicalPath(for: url)
+    let rawTarget = url.standardizedFileURL.path
     var matchedKey: String?
     var matchedData: Data?
 
-    lock.lock()
+    objc_sync_enter(UserDefaults.standard)
     let dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
     for (key, data) in dict {
-      let normalizedKey = key.hasSuffix("/") ? String(key.dropLast()) : key
-      if targetPath == normalizedKey || targetPath.hasPrefix(normalizedKey + "/") {
-        if matchedKey == nil || normalizedKey.count > matchedKey!.count {
+      let normKey = normalizedKey(key)
+      let matchesCanonical = canonicalTarget == normKey || canonicalTarget.hasPrefix(normKey + "/")
+      let matchesRaw = rawTarget == normKey || rawTarget.hasPrefix(normKey + "/")
+      if matchesCanonical || matchesRaw {
+        if matchedKey == nil || normKey.count > normalizedKey(matchedKey!).count {
           matchedKey = key
           matchedData = data
         }
       }
     }
-    lock.unlock()
+    objc_sync_exit(UserDefaults.standard)
 
     var bookmarkedURL: URL?
     if let data = matchedData {
       var isStale = false
-      bookmarkedURL = try? URL(
+      if let resolved = try? URL(
         resolvingBookmarkData: data,
         options: [],
         relativeTo: nil,
         bookmarkDataIsStale: &isStale
-      )
+      ) {
+        bookmarkedURL = resolved
+        if isStale, let key = matchedKey,
+           let refreshed = (try? resolved.bookmarkData(
+             options: .minimalBookmark,
+             includingResourceValuesForKeys: nil,
+             relativeTo: nil
+           )) ?? (try? resolved.bookmarkData(
+             options: [],
+             includingResourceValuesForKeys: nil,
+             relativeTo: nil
+           )) {
+          objc_sync_enter(UserDefaults.standard)
+          var updated = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+          updated[key] = refreshed
+          updated[canonicalPath(for: resolved)] = refreshed
+          UserDefaults.standard.set(updated, forKey: defaultsKey)
+          objc_sync_exit(UserDefaults.standard)
+        }
+      }
     }
 
     let didStartBookmark = bookmarkedURL?.startAccessingSecurityScopedResource() ?? false
@@ -49,7 +78,10 @@ private enum ZipBookmarkStore {
   }
 }
 
+private struct EntryTooLargeError: Error {}
+
 private final class IndexedArchive {
+  private let ioLock = NSLock()
   let archive: Archive
   let files: [String: Entry]
   let directories: [String: [String]]
@@ -62,6 +94,14 @@ private final class IndexedArchive {
     self.releaseAccess = releaseAccess
   }
 
+  // ZIPFoundation's Archive shares a single FILE* cursor across extract calls,
+  // so concurrent reads/extractions on the same handle must be serialized.
+  func withLockedArchive<T>(_ work: (Archive) throws -> T) rethrows -> T {
+    ioLock.lock()
+    defer { ioLock.unlock() }
+    return try work(archive)
+  }
+
   deinit {
     releaseAccess()
   }
@@ -69,7 +109,7 @@ private final class IndexedArchive {
 
 public class NativeZipArchiveModule: Module {
   private static let maxEntryBytes = 1024 * 1024
-  private static let maxArchiveFileBytes = 16 * 1024 * 1024
+  private static let maxArchiveFileBytes = 64 * 1024 * 1024
 
   private let archiveLock = NSLock()
   private var openArchives: [Int: IndexedArchive] = [:]
@@ -77,19 +117,36 @@ public class NativeZipArchiveModule: Module {
 
   private func resolveURL(from pathOrUri: String) -> URL {
     if pathOrUri.hasPrefix("file://") {
-      if let url = URL(string: pathOrUri), url.isFileURL {
-        return url
+      let withoutScheme: String
+      if pathOrUri.hasPrefix("file://localhost/") {
+        withoutScheme = String(pathOrUri.dropFirst("file://localhost".count))
+      } else {
+        withoutScheme = String(pathOrUri.dropFirst("file://".count))
       }
-      let stripped = String(pathOrUri.dropFirst("file://".count))
-      let decoded = stripped.removingPercentEncoding ?? stripped
+      let decoded = withoutScheme.removingPercentEncoding ?? withoutScheme
+      if let url = URL(string: pathOrUri), url.isFileURL {
+        if url.fragment == nil && url.query == nil {
+          return url
+        }
+        if FileManager.default.fileExists(atPath: decoded) {
+          return URL(fileURLWithPath: decoded)
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+          return url
+        }
+      }
       return URL(fileURLWithPath: decoded)
+    }
+    if let parsed = URL(string: pathOrUri), let scheme = parsed.scheme, !scheme.isEmpty, scheme.count > 1 {
+      return parsed
     }
     return URL(fileURLWithPath: pathOrUri)
   }
 
   private func relativeEntryPath(_ entryName: String) throws -> String {
+    let slashNormalized = entryName.replacingOccurrences(of: "\\", with: "/")
     var parts: [String] = []
-    for rawPart in entryName.split(separator: "/", omittingEmptySubsequences: false) {
+    for rawPart in slashNormalized.split(separator: "/", omittingEmptySubsequences: false) {
       let part = String(rawPart)
       if part.isEmpty || part == "." {
         continue
@@ -115,8 +172,8 @@ public class NativeZipArchiveModule: Module {
     guard !rel.isEmpty else {
       throw NSError(domain: "NativeZipArchive", code: 2, userInfo: [NSLocalizedDescriptionKey: "Empty ZIP entry path"])
     }
-    let canonicalRoot = destinationDir.standardizedFileURL.path
-    let outputURL = destinationDir.appendingPathComponent(rel).standardizedFileURL
+    let canonicalRoot = destinationDir.resolvingSymlinksInPath().standardizedFileURL.path
+    let outputURL = destinationDir.appendingPathComponent(rel).resolvingSymlinksInPath().standardizedFileURL
     let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
     guard outputURL.path.hasPrefix(rootPrefix) else {
       throw NSError(
@@ -130,16 +187,29 @@ public class NativeZipArchiveModule: Module {
 
   private func readEntryData(archive: Archive, entry: Entry, maxBytes: Int) throws -> Data {
     if entry.uncompressedSize > UInt64(maxBytes) {
-      throw NSError(domain: "NativeZipArchive", code: 3, userInfo: [NSLocalizedDescriptionKey: "Entry is too large"])
+      throw EntryTooLargeError()
     }
     var data = Data()
     _ = try archive.extract(entry, skipCRC32: false) { chunk in
       if data.count + chunk.count > maxBytes {
-        throw NSError(domain: "NativeZipArchive", code: 3, userInfo: [NSLocalizedDescriptionKey: "Entry is too large"])
+        throw EntryTooLargeError()
       }
       data.append(chunk)
     }
     return data
+  }
+
+  private func coordinateReading<T>(url: URL, _ work: (URL) throws -> T) throws -> T {
+    var coordinatorError: NSError?
+    var innerResult: Result<T, Error>?
+    let coordinator = NSFileCoordinator()
+    coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+      innerResult = Result { try work(coordinatedURL) }
+    }
+    if let coordinatorError {
+      throw coordinatorError
+    }
+    return try innerResult!.get()
   }
 
   private func indexArchive(url: URL, releaseAccess: @escaping () -> Void) throws -> IndexedArchive {
@@ -179,6 +249,22 @@ public class NativeZipArchiveModule: Module {
     return archive
   }
 
+  private func extractStaged(archive: Archive, entry: Entry, to destURL: URL) throws {
+    let fm = FileManager.default
+    let parent = destURL.deletingLastPathComponent()
+    if !fm.fileExists(atPath: parent.path) {
+      try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+    }
+    let stagingURL = parent.appendingPathComponent(".\(destURL.lastPathComponent).\(UUID().uuidString).tmp")
+    defer { try? fm.removeItem(at: stagingURL) }
+    _ = try archive.extract(entry, to: stagingURL)
+    if fm.fileExists(atPath: destURL.path) {
+      _ = try fm.replaceItemAt(destURL, withItemAt: stagingURL)
+    } else {
+      try fm.moveItem(at: stagingURL, to: destURL)
+    }
+  }
+
   private func performUnzip(sourceURL: URL, destURL: URL) throws {
     let fm = FileManager.default
     if !fm.fileExists(atPath: destURL.path) {
@@ -187,21 +273,15 @@ public class NativeZipArchiveModule: Module {
     let archive = try Archive(url: sourceURL, accessMode: .read)
     for entry in archive where entry.type == .file {
       let targetURL = try resolveDestinationFile(destinationDir: destURL, entryName: entry.path)
-      let parent = targetURL.deletingLastPathComponent()
-      if !fm.fileExists(atPath: parent.path) {
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-      }
-      if fm.fileExists(atPath: targetURL.path) {
-        try fm.removeItem(at: targetURL)
-      }
-      _ = try archive.extract(entry, to: targetURL)
+      try extractStaged(archive: archive, entry: entry, to: targetURL)
     }
   }
 
   private func performZip(sourceDirURL: URL, zipURL: URL) throws {
     let fm = FileManager.default
+    let canonicalSourceDir = sourceDirURL.resolvingSymlinksInPath().standardizedFileURL
     var isDir: ObjCBool = false
-    guard fm.fileExists(atPath: sourceDirURL.path, isDirectory: &isDir), isDir.boolValue else {
+    guard fm.fileExists(atPath: canonicalSourceDir.path, isDirectory: &isDir), isDir.boolValue else {
       throw NSError(domain: "NativeZipArchive", code: 2, userInfo: [NSLocalizedDescriptionKey: "Source directory does not exist"])
     }
     let parent = zipURL.deletingLastPathComponent()
@@ -213,10 +293,10 @@ public class NativeZipArchiveModule: Module {
     }
 
     let archive = try Archive(url: zipURL, accessMode: .create)
-    let basePath = sourceDirURL.standardizedFileURL.path
+    let basePath = canonicalSourceDir.path
     let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
 
-    guard let enumerator = fm.enumerator(at: sourceDirURL, includingPropertiesForKeys: [.isDirectoryKey]) else {
+    guard let enumerator = fm.enumerator(at: canonicalSourceDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
       return
     }
     for case let fileURL as URL in enumerator {
@@ -224,7 +304,7 @@ public class NativeZipArchiveModule: Module {
       if values?.isDirectory == true {
         continue
       }
-      let fullPath = fileURL.standardizedFileURL.path
+      let fullPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
       let relPath = fullPath.hasPrefix(basePrefix)
         ? String(fullPath.dropFirst(basePrefix.count))
         : fileURL.lastPathComponent
@@ -250,7 +330,9 @@ public class NativeZipArchiveModule: Module {
           releaseSource()
         }
         do {
-          try self.performUnzip(sourceURL: sourceURL, destURL: destURL)
+          try self.coordinateReading(url: sourceURL) { coordinatedSource in
+            try self.performUnzip(sourceURL: coordinatedSource, destURL: destURL)
+          }
           promise.resolve(nil)
         } catch {
           promise.reject("UNZIP_FAILED", error.localizedDescription)
@@ -264,14 +346,18 @@ public class NativeZipArchiveModule: Module {
         let release = ZipBookmarkStore.acquireAccess(for: sourceURL)
         defer { release() }
         do {
-          let archive = try Archive(url: sourceURL, accessMode: .read)
-          let normalized = try self.relativeEntryPath(entryName)
-          guard let entry = archive[entryName] ?? archive[normalized] else {
-            promise.resolve(nil)
-            return
+          let text: String? = try self.coordinateReading(url: sourceURL) { coordinatedSource in
+            let archive = try Archive(url: coordinatedSource, accessMode: .read)
+            let normalized = try self.relativeEntryPath(entryName)
+            guard let entry = archive[entryName] ?? archive[normalized] else {
+              return nil
+            }
+            let data = try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxEntryBytes)
+            return String(decoding: data, as: UTF8.self)
           }
-          let data = try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxEntryBytes)
-          promise.resolve(String(data: data, encoding: .utf8) ?? "")
+          promise.resolve(text)
+        } catch is EntryTooLargeError {
+          promise.reject("ENTRY_TOO_LARGE", "Entry is too large")
         } catch {
           promise.reject("READ_ENTRY_FAILED", error.localizedDescription)
         }
@@ -281,9 +367,15 @@ public class NativeZipArchiveModule: Module {
     AsyncFunction("openArchive") { (sourcePath: String, promise: Promise) in
       DispatchQueue.global(qos: .userInitiated).async {
         let sourceURL = self.resolveURL(from: sourcePath)
+        guard sourceURL.isFileURL else {
+          promise.reject("NOT_SEEKABLE", "Archive source is not a seekable local file")
+          return
+        }
         let release = ZipBookmarkStore.acquireAccess(for: sourceURL)
         do {
-          let indexed = try self.indexArchive(url: sourceURL, releaseAccess: release)
+          let indexed = try self.coordinateReading(url: sourceURL) { coordinatedSource in
+            try self.indexArchive(url: coordinatedSource, releaseAccess: release)
+          }
           self.archiveLock.lock()
           self.nextArchiveHandle += 1
           let handle = self.nextArchiveHandle
@@ -299,8 +391,9 @@ public class NativeZipArchiveModule: Module {
 
     AsyncFunction("closeArchive") { (handle: Int, promise: Promise) in
       self.archiveLock.lock()
-      _ = self.openArchives.removeValue(forKey: handle)
+      let removed = self.openArchives.removeValue(forKey: handle)
       self.archiveLock.unlock()
+      _ = removed
       promise.resolve(nil)
     }
 
@@ -365,8 +458,12 @@ public class NativeZipArchiveModule: Module {
             promise.reject("ENOENT", "No archive entry: \(path)")
             return
           }
-          let data = try self.readEntryData(archive: indexed.archive, entry: entry, maxBytes: Self.maxArchiveFileBytes)
-          promise.resolve(String(data: data, encoding: .utf8) ?? "")
+          let data = try indexed.withLockedArchive { archive in
+            try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxArchiveFileBytes)
+          }
+          promise.resolve(String(decoding: data, as: UTF8.self))
+        } catch is EntryTooLargeError {
+          promise.reject("READ_ARCHIVE_FAILED", "Entry is too large")
         } catch {
           promise.reject("READ_ARCHIVE_FAILED", error.localizedDescription)
         }
@@ -385,15 +482,9 @@ public class NativeZipArchiveModule: Module {
             promise.reject("ENOENT", "No archive entry: \(path)")
             return
           }
-          let fm = FileManager.default
-          let parent = destURL.deletingLastPathComponent()
-          if !fm.fileExists(atPath: parent.path) {
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+          try indexed.withLockedArchive { archive in
+            try self.extractStaged(archive: archive, entry: entry, to: destURL)
           }
-          if fm.fileExists(atPath: destURL.path) {
-            try fm.removeItem(at: destURL)
-          }
-          _ = try indexed.archive.extract(entry, to: destURL)
           promise.resolve(nil)
         } catch {
           promise.reject("EXTRACT_ARCHIVE_FAILED", error.localizedDescription)

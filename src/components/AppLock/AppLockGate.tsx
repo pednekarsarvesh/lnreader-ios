@@ -10,6 +10,7 @@ import {
   BackHandler,
   Image,
   Modal,
+  Platform,
   StyleSheet,
   Text,
   View,
@@ -138,7 +139,11 @@ const AppLockGate = ({ children }: PropsWithChildren) => {
         animationType="none"
         statusBarTranslucent
         navigationBarTranslucent
-        onRequestClose={BackHandler.exitApp}
+        onRequestClose={() => {
+          if (Platform.OS === 'android') {
+            BackHandler.exitApp();
+          }
+        }}
       >
         <View
           testID="app-lock-screen"

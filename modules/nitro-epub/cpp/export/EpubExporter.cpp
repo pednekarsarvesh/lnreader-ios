@@ -27,15 +27,22 @@ EpubArchiveResult exportEpubArchive(
   std::vector<EpubArchiveChapter> availableChapters;
   availableChapters.reserve(chapters.size());
   for (const EpubArchiveChapter& chapter : chapters) {
-    if (std::filesystem::is_regular_file(chapter.htmlPath)) {
-      availableChapters.push_back(chapter);
+    const std::filesystem::path resolvedHtml = localPathFromUri(chapter.htmlPath);
+    const std::filesystem::path htmlPath =
+        resolvedHtml.empty() ? std::filesystem::path(chapter.htmlPath) : resolvedHtml;
+    if (std::filesystem::is_regular_file(htmlPath)) {
+      EpubArchiveChapter resolvedChapter = chapter;
+      resolvedChapter.htmlPath = htmlPath.string();
+      availableChapters.push_back(std::move(resolvedChapter));
     }
   }
   if (availableChapters.empty()) {
     throw std::runtime_error("EPUB requires at least one downloaded chapter");
   }
 
-  const std::filesystem::path finalPath(outputPath);
+  const std::filesystem::path resolvedOutput = localPathFromUri(outputPath);
+  const std::filesystem::path finalPath =
+      resolvedOutput.empty() ? std::filesystem::path(outputPath) : resolvedOutput;
   const std::filesystem::path temporaryPath = finalPath.string() + ".tmp";
   if (!finalPath.parent_path().empty()) {
     std::filesystem::create_directories(finalPath.parent_path());

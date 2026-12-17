@@ -62,7 +62,21 @@ const withReaderAssets = config => {
     const project = modConfig.modResults;
     const resourcePath = `${projectName}/reader-assets`;
 
-    if (!project.hasFile(resourcePath)) {
+    const fileRefs = project.pbxFileReferenceSection();
+    const hasReaderAssetsRef = Object.values(fileRefs).some(entry => {
+      if (!entry || typeof entry !== 'object') {
+        return false;
+      }
+      const entryPath = unquote(entry.path);
+      const entryName = unquote(entry.name);
+      return (
+        entryPath === resourcePath ||
+        entryPath === 'reader-assets' ||
+        entryName === 'reader-assets'
+      );
+    });
+
+    if (!hasReaderAssetsRef && !project.hasFile(resourcePath)) {
       IOSConfig.XcodeUtils.addResourceFileToGroup({
         filepath: resourcePath,
         groupName: projectName,
@@ -72,9 +86,9 @@ const withReaderAssets = config => {
       });
     }
 
-    const fileRefs = project.pbxFileReferenceSection();
-    for (const key of Object.keys(fileRefs)) {
-      const entry = fileRefs[key];
+    const updatedFileRefs = project.pbxFileReferenceSection();
+    for (const key of Object.keys(updatedFileRefs)) {
+      const entry = updatedFileRefs[key];
       if (!entry || typeof entry !== 'object') {
         continue;
       }

@@ -42,10 +42,39 @@ import type { TransactionParameter } from '@database/manager/manager.d';
 import { getLibraryDefaultCategoryId } from '@hooks/persisted/useSettings';
 import NativeFile from '@modules/native-file';
 import { BUILT_IN_CATEGORY_IDS } from '@database/constants';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import {
   createNovelTriggerQueryDelete,
   createNovelTriggerQueryInsert,
 } from '@database/queryStrings/triggers';
+
+const LOCAL_PLUGIN_ID = 'local';
+
+const isLocalPlugin = (pluginId: string): boolean =>
+  pluginId === LOCAL_PLUGIN_ID || pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID;
+
+const toSafeFileUri = (path: string): string =>
+  path.startsWith('file://')
+    ? path
+    : encodeURI(`file://${path}`).replace(/#/g, '%23').replace(/\?/g, '%3F');
+
+const decodeFileUriPath = (uri: string): string => {
+  const raw = uri.replace(/^file:\/\//i, '');
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+};
+
+const normalizeLocalNovel = <
+  T extends { pluginId: string; isLocal?: boolean | null },
+>(
+  novel: T,
+): T =>
+  isLocalPlugin(novel.pluginId) && !novel.isLocal
+    ? { ...novel, isLocal: true }
+    : novel;
 
 const getBuiltInDefaultCategory = async (tx: TransactionParameter) => {
   const defaultCategory = await tx
@@ -119,6 +148,7 @@ export const insertNovelAndChapters = async (
         status: sourceNovel.status || null,
         genres: sourceNovel.genres || null,
         totalPages: sourceNovel.totalPages || 0,
+        isLocal: isLocalPlugin(pluginId),
       })
       .onConflictDoNothing()
       .returning()
@@ -132,12 +162,12 @@ export const insertNovelAndChapters = async (
       const novelDir = NOVEL_STORAGE + '/' + pluginId + '/' + novelId;
       await NativeFile.mkdir(novelDir);
       const novelCoverPath = novelDir + '/cover.png';
-      const novelCoverUri = 'file://' + novelCoverPath;
+      const novelCoverUri = toSafeFileUri(novelCoverPath);
 
       try {
         if (sourceNovel.cover.startsWith('file://')) {
           await NativeFile.copyFile(
-            decodeURIComponent(sourceNovel.cover.replace(/^file:\/\//, '')),
+            decodeFileUriPath(sourceNovel.cover),
             novelCoverPath,
           );
         } else {
@@ -163,13 +193,15 @@ export const insertNovelAndChapters = async (
 };
 
 export const getAllNovels = async (): Promise<NovelInfo[]> => {
-  return dbManager.select().from(novelSchema).all();
+  const rows = await dbManager.select().from(novelSchema).all();
+  return rows.map(normalizeLocalNovel);
 };
 
 export const getNovelById = (novelId: number): DBNovelInfo | undefined => {
-  return dbManager.getSync(
+  const res = dbManager.getSync(
     dbManager.select().from(novelSchema).where(eq(novelSchema.id, novelId)),
   );
+  return res ? normalizeLocalNovel(res) : undefined;
 };
 
 export const getNovelByPath = (
@@ -187,7 +219,7 @@ export const getNovelByPath = (
         ),
       ),
   );
-  return res;
+  return res ? normalizeLocalNovel(res) : undefined;
 };
 
 /**
@@ -198,8 +230,8 @@ export const getNovelByPath = (
 export const getNovelByPathPrefix = (
   novelPath: string,
   pluginId: string,
-): DBNovelInfo | undefined =>
-  dbManager.getSync(
+): DBNovelInfo | undefined => {
+  const res = dbManager.getSync(
     dbManager
       .select()
       .from(novelSchema)
@@ -214,6 +246,8 @@ export const getNovelByPathPrefix = (
       )
       .orderBy(desc(novelSchema.inLibrary), novelSchema.id),
   );
+  return res ? normalizeLocalNovel(res) : undefined;
+};
 
 /**
  * Toggles a novel's presence in the library.
@@ -227,10 +261,14 @@ export const switchNovelToLibraryQuery = async (
   const novel = await getNovelByPath(novelPath, pluginId);
   if (novel) {
     const newInLibrary = !novel.inLibrary;
+    const isLocal = isLocalPlugin(novel.pluginId);
     await dbManager.write(async tx => {
       await tx
         .update(novelSchema)
-        .set({ inLibrary: newInLibrary })
+        .set({
+          inLibrary: newInLibrary,
+          ...(isLocal && !novel.isLocal ? { isLocal: true } : {}),
+        })
         .where(eq(novelSchema.id, novel.id))
         .run();
 
@@ -257,7 +295,7 @@ export const switchNovelToLibraryQuery = async (
             .run();
         }
 
-        if (novel.pluginId === 'local') {
+        if (isLocal) {
           await tx
             .insert(novelCategorySchema)
             .values({
@@ -273,15 +311,20 @@ export const switchNovelToLibraryQuery = async (
     if (newInLibrary) {
       await updateNovelSchedule(novel.id);
     }
-    return { ...novel, inLibrary: newInLibrary };
+    const updated: DBNovelInfo = { ...novel, inLibrary: newInLibrary };
+    return normalizeLocalNovel(updated);
   } else {
     const sourceNovel = await fetchNovel(pluginId, novelPath);
     const novelId = await insertNovelAndChapters(pluginId, sourceNovel);
     if (novelId) {
+      const isLocal = isLocalPlugin(pluginId);
       await dbManager.write(async tx => {
         await tx
           .update(novelSchema)
-          .set({ inLibrary: true })
+          .set({
+            inLibrary: true,
+            ...(isLocal ? { isLocal: true } : {}),
+          })
           .where(eq(novelSchema.id, novelId))
           .run();
 
@@ -296,6 +339,17 @@ export const switchNovelToLibraryQuery = async (
                 categoryId: category.id,
               })),
             )
+            .run();
+        }
+
+        if (isLocal) {
+          await tx
+            .insert(novelCategorySchema)
+            .values({
+              novelId,
+              categoryId: BUILT_IN_CATEGORY_IDS.local,
+            })
+            .onConflictDoNothing()
             .run();
         }
       });
@@ -365,6 +419,7 @@ export const restoreLibrary = async (novel: NovelInfo) => {
         genres: novel.genres || '',
         totalPages: sourceNovel.totalPages || 0,
         inLibrary: true,
+        isLocal: isLocalPlugin(novel.pluginId),
       })
       .onConflictDoUpdate({
         target: [novelSchema.path, novelSchema.pluginId],
@@ -378,6 +433,7 @@ export const restoreLibrary = async (novel: NovelInfo) => {
           genres: novel.genres || '',
           totalPages: sourceNovel.totalPages || 0,
           inLibrary: true,
+          isLocal: isLocalPlugin(novel.pluginId),
         },
       })
       .returning()
@@ -405,6 +461,55 @@ export const restoreLibrary = async (novel: NovelInfo) => {
   }
 };
 
+export const refreshInPlaceEpubNovel = async (
+  novelId: number,
+  novelPath: string,
+  pluginId: string = LOCAL_FOLDER_EPUB_PLUGIN_ID,
+): Promise<void> => {
+  const sourceNovel = await fetchNovel(pluginId, novelPath);
+  const existing = getNovelById(novelId);
+  let nextCover = existing?.cover ?? sourceNovel.cover ?? null;
+
+  if (sourceNovel.cover) {
+    const novelDir = NOVEL_STORAGE + '/' + pluginId + '/' + novelId;
+    await NativeFile.mkdir(novelDir);
+    const novelCoverPath = novelDir + '/cover.png';
+    const novelCoverUri = `${toSafeFileUri(novelCoverPath)}?${Date.now()}`;
+    try {
+      if (sourceNovel.cover.startsWith('file://')) {
+        await NativeFile.copyFile(
+          decodeFileUriPath(sourceNovel.cover),
+          novelCoverPath,
+        );
+        nextCover = novelCoverUri;
+      }
+    } catch {
+      // Keep existing cover if updating cached cover fails
+    }
+  }
+
+  await dbManager.write(async tx => {
+    await tx
+      .update(novelSchema)
+      .set({
+        name: sourceNovel.name,
+        cover: nextCover,
+        summary: sourceNovel.summary || null,
+        author: sourceNovel.author || null,
+        artist: sourceNovel.artist || null,
+        genres: sourceNovel.genres || null,
+        status: sourceNovel.status || null,
+        isLocal: true,
+      })
+      .where(eq(novelSchema.id, novelId))
+      .run();
+  });
+
+  if (sourceNovel.chapters?.length) {
+    await insertChapters(novelId, sourceNovel.chapters);
+  }
+};
+
 export const updateNovelInfo = async (info: NovelInfo) => {
   await dbManager.write(async tx => {
     await tx
@@ -418,7 +523,7 @@ export const updateNovelInfo = async (info: NovelInfo) => {
         artist: info.artist || '',
         genres: info.genres || '',
         status: info.status || '',
-        isLocal: info.isLocal,
+        isLocal: info.isLocal || isLocalPlugin(info.pluginId),
       })
       .where(eq(novelSchema.id, info.id))
       .run();
@@ -432,7 +537,7 @@ export const pickCustomNovelCover = async (novel: NovelInfo) => {
   const image = await DocumentPicker.getDocumentAsync({ type: 'image/*' });
   if (image.assets && image.assets[0]) {
     const novelDir = NOVEL_STORAGE + '/' + novel.pluginId + '/' + novel.id;
-    let novelCoverUri = 'file://' + novelDir + '/cover.png';
+    let novelCoverUri = toSafeFileUri(novelDir + '/cover.png');
     if (!(await NativeFile.exists(novelDir))) {
       await NativeFile.mkdir(novelDir);
     }

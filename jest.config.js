@@ -45,7 +45,7 @@ module.exports = {
       testEnvironment: 'node',
       // Include shared source dependencies when selecting related tests.
       roots: ['<rootDir>/src'],
-      testMatch: ['<rootDir>/src/database/**/__tests__/**/*.test.ts'],
+      testMatch: ['**/src/database/**/__tests__/**/*.test.ts'],
       moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json', 'node'],
       transform: baseTransform,
       transformIgnorePatterns: baseTransformIgnorePatterns,
@@ -67,7 +67,10 @@ module.exports = {
         // Also pick up non-db .test.ts (hooks, utils, services)
         '**/__tests__/**/*.test.ts',
       ],
-      testPathIgnorePatterns: ['/node_modules/', '<rootDir>/src/database/'],
+      testPathIgnorePatterns: [
+        '[/\\\\]node_modules[/\\\\]',
+        '[/\\\\]src[/\\\\]database[/\\\\]',
+      ],
       moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json', 'node'],
       transform: baseTransform,
       transformIgnorePatterns: baseTransformIgnorePatterns,

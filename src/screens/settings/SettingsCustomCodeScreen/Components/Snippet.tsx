@@ -4,7 +4,7 @@ import { useTheme } from '@hooks/persisted';
 import { getString } from '@i18n/translations';
 import { CodeSnippet } from '@utils/customCode';
 import { memo, useMemo } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, View } from 'react-native';
 import { Text } from 'react-native-paper';
 
 function Snippet({
@@ -163,7 +163,7 @@ const styles = StyleSheet.create({
     lineHeight: 24,
   },
   preview: {
-    fontFamily: 'monospace',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     fontSize: 14,
     lineHeight: 20,
     marginTop: 8,

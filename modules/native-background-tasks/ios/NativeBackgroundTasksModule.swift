@@ -1,6 +1,9 @@
 import ExpoModulesCore
 import Foundation
 import UIKit
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
 
 private struct StoredBackgroundTask: Codable {
   let id: String
@@ -37,6 +40,16 @@ public class NativeBackgroundTasksModule: Module {
   private var tasks: [StoredBackgroundTask] = []
   private var loaded = false
   private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+
+  private var libraryUpdateTaskIdentifier: String {
+    let bundleId = Bundle.main.bundleIdentifier ?? "com.rajarsheechatterjee.LNReader"
+    return "\(bundleId).libraryUpdate"
+  }
+
+  private var automaticBackupTaskIdentifier: String {
+    let bundleId = Bundle.main.bundleIdentifier ?? "com.rajarsheechatterjee.LNReader"
+    return "\(bundleId).automaticBackup"
+  }
 
   private var storeURL: URL {
     let fm = FileManager.default
@@ -82,21 +95,88 @@ public class NativeBackgroundTasksModule: Module {
   }
 
   private func updateBackgroundAssertionLocked() {
-    let hasActive = tasks.contains { $0.state == "running" || $0.state == "queued" }
-    DispatchQueue.main.async {
-      if hasActive && self.bgTaskId == .invalid {
-        self.bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "LNReaderBackgroundTasks") { [weak self] in
-          guard let self else { return }
-          if self.bgTaskId != .invalid {
-            UIApplication.shared.endBackgroundTask(self.bgTaskId)
-            self.bgTaskId = .invalid
-          }
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      let hasActive = self.tasks.contains { $0.state == "running" || $0.state == "queued" }
+      let currentId = self.bgTaskId
+      if hasActive && currentId == .invalid {
+        let newId = UIApplication.shared.beginBackgroundTask(withName: "LNReaderBackgroundTasks") { [weak self] in
+          self?.handleBackgroundTaskExpiration()
         }
-      } else if !hasActive && self.bgTaskId != .invalid {
-        UIApplication.shared.endBackgroundTask(self.bgTaskId)
+        self.bgTaskId = newId
+        self.lock.unlock()
+      } else if !hasActive && currentId != .invalid {
         self.bgTaskId = .invalid
+        self.lock.unlock()
+        UIApplication.shared.endBackgroundTask(currentId)
+      } else {
+        self.lock.unlock()
       }
     }
+  }
+
+  private func handleBackgroundTaskExpiration() {
+    lock.lock()
+    let expiredId = bgTaskId
+    bgTaskId = .invalid
+    var interruptedIds: [String] = []
+    for idx in tasks.indices where tasks[idx].state == "running" {
+      tasks[idx].state = "paused"
+      tasks[idx].updatedAt = nowMs()
+      interruptedIds.append(tasks[idx].id)
+    }
+    if !interruptedIds.isEmpty {
+      persistLocked()
+    }
+    lock.unlock()
+
+    if expiredId != .invalid {
+      UIApplication.shared.endBackgroundTask(expiredId)
+    }
+    for taskId in interruptedIds {
+      DispatchQueue.main.async {
+        self.sendEvent("LNReaderTaskInterrupted", ["taskId": taskId, "action": "pause"])
+      }
+    }
+  }
+
+  private func isBGTaskIdentifierPermitted(_ identifier: String) -> Bool {
+    guard let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] else {
+      return false
+    }
+    return permitted.contains(identifier)
+  }
+
+  private func submitBGTask(identifier: String, intervalHours: Int, requiresProcessing: Bool) {
+    #if canImport(BackgroundTasks)
+    guard isBGTaskIdentifierPermitted(identifier) else { return }
+    let earliestDate = Date(timeIntervalSinceNow: TimeInterval(max(1, intervalHours) * 3600))
+    if requiresProcessing {
+      let request = BGProcessingTaskRequest(identifier: identifier)
+      request.earliestBeginDate = earliestDate
+      request.requiresNetworkConnectivity = false
+      request.requiresExternalPower = false
+      try? BGTaskScheduler.shared.submit(request)
+    } else {
+      let request = BGAppRefreshTaskRequest(identifier: identifier)
+      request.earliestBeginDate = earliestDate
+      try? BGTaskScheduler.shared.submit(request)
+    }
+    #else
+    _ = identifier
+    _ = intervalHours
+    _ = requiresProcessing
+    #endif
+  }
+
+  private func cancelBGTask(identifier: String) {
+    #if canImport(BackgroundTasks)
+    guard isBGTaskIdentifierPermitted(identifier) else { return }
+    BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+    #else
+    _ = identifier
+    #endif
   }
 
   private func dispatchNextQueuedTaskLocked() -> StoredBackgroundTask? {
@@ -185,7 +265,7 @@ public class NativeBackgroundTasksModule: Module {
     AsyncFunction("enqueue") { (type: String, payload: String, title: String, description: String, allowsDuplicates: Bool, queueName: String) -> String in
       self.lock.lock()
       self.ensureLoadedLocked()
-      if !allowsDuplicates, let existing = self.tasks.first(where: { $0.type == type && ($0.state == "queued" || $0.state == "running") }) {
+      if !allowsDuplicates, let existing = self.tasks.first(where: { $0.type == type && ($0.state == "queued" || $0.state == "running" || $0.state == "paused") }) {
         let existingId = existing.id
         self.lock.unlock()
         return existingId
@@ -235,18 +315,25 @@ public class NativeBackgroundTasksModule: Module {
       var wasRunning = false
       self.lock.lock()
       self.ensureLoadedLocked()
-      if let idx = self.tasks.firstIndex(where: { $0.id == taskId }) {
-        wasRunning = self.tasks[idx].state == "running"
+      guard let idx = self.tasks.firstIndex(where: { $0.id == taskId }) else {
+        self.lock.unlock()
+        throw NSError(domain: "NativeBackgroundTasks", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown background task: \(taskId)"])
+      }
+      wasRunning = self.tasks[idx].state == "running"
+      if self.tasks[idx].state == "running" || self.tasks[idx].state == "queued" {
         self.tasks[idx].state = "paused"
         self.tasks[idx].updatedAt = self.nowMs()
         self.persistLocked()
       }
-      self.updateBackgroundAssertionLocked()
+      let next = self.dispatchNextQueuedTaskLocked()
       self.lock.unlock()
       if wasRunning {
         DispatchQueue.main.async {
           self.sendEvent("LNReaderTaskInterrupted", ["taskId": taskId, "action": "pause"])
         }
+      }
+      if let next {
+        self.emitExecute(next)
       }
     }
 
@@ -273,12 +360,14 @@ public class NativeBackgroundTasksModule: Module {
       var wasRunning = false
       self.lock.lock()
       self.ensureLoadedLocked()
-      if let idx = self.tasks.firstIndex(where: { $0.id == taskId }) {
-        wasRunning = self.tasks[idx].state == "running"
-        self.tasks[idx].state = "cancelled"
-        self.tasks[idx].updatedAt = self.nowMs()
-        self.persistLocked()
+      guard let idx = self.tasks.firstIndex(where: { $0.id == taskId }) else {
+        self.lock.unlock()
+        throw NSError(domain: "NativeBackgroundTasks", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown background task: \(taskId)"])
       }
+      wasRunning = self.tasks[idx].state == "running"
+      self.tasks[idx].state = "cancelled"
+      self.tasks[idx].updatedAt = self.nowMs()
+      self.persistLocked()
       let next = self.dispatchNextQueuedTaskLocked()
       self.lock.unlock()
       if wasRunning {
@@ -306,11 +395,13 @@ public class NativeBackgroundTasksModule: Module {
     AsyncFunction("updateCheckpoint") { (taskId: String, checkpoint: String) in
       self.lock.lock()
       self.ensureLoadedLocked()
-      if let idx = self.tasks.firstIndex(where: { $0.id == taskId }) {
-        self.tasks[idx].checkpoint = checkpoint
-        self.tasks[idx].updatedAt = self.nowMs()
-        self.persistLocked()
+      guard let idx = self.tasks.firstIndex(where: { $0.id == taskId }) else {
+        self.lock.unlock()
+        throw NSError(domain: "NativeBackgroundTasks", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown background task: \(taskId)"])
       }
+      self.tasks[idx].checkpoint = checkpoint
+      self.tasks[idx].updatedAt = self.nowMs()
+      self.persistLocked()
       self.lock.unlock()
     }
 
@@ -329,7 +420,7 @@ public class NativeBackgroundTasksModule: Module {
           self.tasks[idx].state = "completed"
         }
         self.tasks[idx].checkpoint = nil
-        self.tasks[idx].progress = 1
+        self.tasks[idx].progress = nil
         self.tasks[idx].progressText = completionText
         self.tasks[idx].updatedAt = self.nowMs()
         self.persistLocked()
@@ -372,10 +463,16 @@ public class NativeBackgroundTasksModule: Module {
       if let data = try? JSONEncoder().encode(cfg) {
         UserDefaults.standard.set(data, forKey: Self.libraryUpdateScheduleKey)
       }
+      self.submitBGTask(
+        identifier: self.libraryUpdateTaskIdentifier,
+        intervalHours: intervalHours,
+        requiresProcessing: false
+      )
     }
 
     AsyncFunction("cancelLibraryUpdates") {
       UserDefaults.standard.removeObject(forKey: Self.libraryUpdateScheduleKey)
+      self.cancelBGTask(identifier: self.libraryUpdateTaskIdentifier)
     }
 
     AsyncFunction("scheduleAutomaticBackups") { (intervalHours: Int, title: String, description: String, directoryUri: String) in
@@ -389,10 +486,16 @@ public class NativeBackgroundTasksModule: Module {
       if let data = try? JSONEncoder().encode(cfg) {
         UserDefaults.standard.set(data, forKey: Self.automaticBackupScheduleKey)
       }
+      self.submitBGTask(
+        identifier: self.automaticBackupTaskIdentifier,
+        intervalHours: intervalHours,
+        requiresProcessing: true
+      )
     }
 
     AsyncFunction("cancelAutomaticBackups") {
       UserDefaults.standard.removeObject(forKey: Self.automaticBackupScheduleKey)
+      self.cancelBGTask(identifier: self.automaticBackupTaskIdentifier)
     }
 
     OnDestroy {

@@ -199,12 +199,42 @@ void processImages(
 } // namespace
 
 std::filesystem::path localPathFromUri(const std::string& uri) {
-  constexpr const char* FILE_SCHEME = "file://";
-  if (uri.rfind(FILE_SCHEME, 0) == 0) {
-    return percentDecode(uri.substr(7));
+  std::string stripped = uri;
+  const std::size_t suffix = stripped.find_first_of("?#");
+  if (suffix != std::string::npos) {
+    std::error_code ec;
+    const std::string decodedRaw =
+        stripped.rfind("file://", 0) == 0
+            ? percentDecode(stripped.substr(7))
+            : stripped;
+    if (stripped.rfind("file://", 0) == 0 ||
+        !std::filesystem::exists(std::filesystem::path(decodedRaw), ec)) {
+      const std::string candidateWithoutSuffix = stripped.substr(0, suffix);
+      if (stripped.rfind("file://", 0) == 0 ||
+          std::filesystem::exists(
+              std::filesystem::path(candidateWithoutSuffix), ec)) {
+        stripped = candidateWithoutSuffix;
+      }
+    }
   }
-  if (!uri.empty() && uri.front() == '/') {
-    return percentDecode(uri);
+  constexpr const char* FILE_SCHEME = "file://";
+  if (stripped.rfind(FILE_SCHEME, 0) == 0) {
+    std::string pathPart = stripped.substr(7);
+    if (pathPart.rfind("localhost/", 0) == 0) {
+      pathPart = pathPart.substr(9);
+    }
+    const std::string decoded = percentDecode(pathPart);
+    if (!decoded.empty() && decoded.front() == '/') {
+      return std::filesystem::path(decoded);
+    }
+    return {};
+  }
+  if (!stripped.empty() && stripped.front() == '/') {
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(stripped), ec)) {
+      return std::filesystem::path(stripped);
+    }
+    return std::filesystem::path(percentDecode(stripped));
   }
   return {};
 }

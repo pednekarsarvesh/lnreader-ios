@@ -1,6 +1,7 @@
 import {
   buildInPlaceChapterRef,
   extractChapterDependencies,
+  extractCssDependencies,
   extractHtmlTitle,
   parseContainerXml,
   parseInPlaceChapterRef,
@@ -8,8 +9,10 @@ import {
   parseNcxToc,
   parseOpfXml,
   resolveZipRelativePath,
+  rewriteCssUrls,
   rewriteInPlaceChapterHtml,
   stripEpubExtension,
+  toSafeFileUri,
 } from '../inPlaceEpubParser';
 
 describe('inPlaceEpubParser', () => {
@@ -150,5 +153,110 @@ describe('inPlaceEpubParser', () => {
     expect(rewritten).not.toContain('onclick');
     expect(rewritten).not.toContain('onload');
     expect(rewritten).not.toContain('<link');
+  });
+
+  test('preserves body when XHTML has self-closing script/title/anchor tags', () => {
+    const xhtml = `<?xml version="1.0" encoding="utf-8"?>
+      <html xmlns="http://www.w3.org/1999/xhtml">
+        <head>
+          <title />
+          <script src="reader.js" />
+        </head>
+        <body>
+          <a id="top" />
+          <div class="spacer" />
+          <p>Visible paragraph</p>
+        </body>
+      </html>`;
+
+    const rewritten = rewriteInPlaceChapterHtml({
+      rawHtml: xhtml,
+      chapterEntryPath: 'OEBPS/Text/ch1.xhtml',
+      cssBlocks: ['/* </style> */ body { margin: 0; }'],
+      imageUriByEntryPath: {},
+    });
+
+    expect(rewritten).toContain('<p>Visible paragraph</p>');
+    expect(rewritten).not.toContain('<script');
+    expect(rewritten).toContain('/* <\\/style> */ body { margin: 0; }');
+  });
+
+  test('ignores non-image meta cover items and falls back to cover-image', () => {
+    const opfXml = `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <metadata>
+        <meta name="cover" content="cover-page"/>
+      </metadata>
+      <manifest>
+        <item id="cover-page" href="Text/cover.xhtml" media-type="application/xhtml+xml"/>
+        <item id="cover-img" href="Images/cover.svg" media-type="image/svg+xml" properties="cover-image"/>
+        <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+      </manifest>
+      <spine><itemref idref="ch1"/></spine>
+    </package>`;
+
+    const opf = parseOpfXml(opfXml, 'OEBPS/content.opf');
+    expect(opf.coverPath).toBe('OEBPS/Images/cover.svg');
+  });
+
+  test('extracts CSS imports/urls, srcset, and prevents cross-chapter link hijacking', () => {
+    const css = `/* url("../Images/ignored.png") */
+      @import "../Styles/base.css";
+      @font-face { src: url("../Fonts/serif.ttf"); }
+      .bg { background-image: url('../Images/bg.png'); }`;
+
+    expect(extractCssDependencies(css, 'OEBPS/Styles/main.css')).toEqual({
+      importPaths: ['OEBPS/Styles/base.css'],
+      assetPaths: ['OEBPS/Fonts/serif.ttf', 'OEBPS/Images/bg.png'],
+    });
+
+    const rewrittenCss = rewriteCssUrls(css, 'OEBPS/Styles/main.css', {
+      'OEBPS/Fonts/serif.ttf': 'file:///cache/serif.ttf',
+      'OEBPS/Images/bg.png': 'file:///cache/bg.png',
+    });
+    expect(rewrittenCss).not.toContain('@import');
+    expect(rewrittenCss).toContain("url('file:///cache/serif.ttf')");
+    expect(rewrittenCss).toContain("url('file:///cache/bg.png')");
+
+    const html = `<html><body>
+      <img srcset="../Images/a.jpg 1x, ../Images/b.jpg 2x" />
+      <div style="background-image: url('../Images/bg.png')"></div>
+      <a href="ch1.xhtml#fn1">Footnote</a>
+      <a href="ch2.xhtml#sec">Next</a>
+      <a href="https://example.com">External</a>
+    </body></html>`;
+
+    expect(extractChapterDependencies(html, 'OEBPS/Text/ch1.xhtml')).toEqual({
+      cssPaths: [],
+      imagePaths: [
+        'OEBPS/Images/a.jpg',
+        'OEBPS/Images/b.jpg',
+        'OEBPS/Images/bg.png',
+      ],
+    });
+
+    const rewritten = rewriteInPlaceChapterHtml({
+      rawHtml: html,
+      chapterEntryPath: 'OEBPS/Text/ch1.xhtml',
+      cssBlocks: [],
+      imageUriByEntryPath: {
+        'OEBPS/Images/a.jpg': 'file:///cache/a.jpg',
+        'OEBPS/Images/b.jpg': 'file:///cache/b.jpg',
+        'OEBPS/Images/bg.png': 'file:///cache/bg.png',
+      },
+    });
+    expect(rewritten).toContain(
+      'file:///cache/a.jpg 1x, file:///cache/b.jpg 2x',
+    );
+    expect(rewritten).toContain("url('file:///cache/bg.png')");
+    expect(rewritten).toContain('href="#fn1"');
+    expect(rewritten).toContain('data-epub-href="OEBPS/Text/ch2.xhtml#sec"');
+    expect(rewritten).not.toContain('href="ch2.xhtml#sec"');
+    expect(rewritten).toContain('href="https://example.com"');
+  });
+
+  test('encodes file:// URIs safely for spaces, #, and ?', () => {
+    expect(toSafeFileUri('/var/mobile/Book #1/cover?v=2.jpg')).toBe(
+      'file:///var/mobile/Book%20%231/cover%3Fv=2.jpg',
+    );
   });
 });

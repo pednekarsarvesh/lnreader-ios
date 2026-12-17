@@ -28,6 +28,7 @@ import type {
   LibraryFilterKey,
   LibraryFilters,
 } from '@screens/library/constants/constants';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 
 const smartUpdateConditions = ({
   skipCompleted,
@@ -45,6 +46,13 @@ const isDownloaded = () =>
   or(
     gt(novelSchema.chaptersDownloaded, castInt(0)),
     eq(novelSchema.isLocal, true),
+    eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID),
+  );
+
+const isNonLocalNovel = () =>
+  and(
+    eq(novelSchema.isLocal, false),
+    ne(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID),
   );
 
 const libraryFilterConditions: Record<LibraryFilterKey, () => SQL | undefined> =
@@ -88,7 +96,7 @@ export const getLibraryNovelsQuery = (
     .where(
       and(
         eq(novelSchema.inLibrary, true),
-        excludeLocalNovels ? eq(novelSchema.isLocal, false) : undefined,
+        excludeLocalNovels ? isNonLocalNovel() : undefined,
         ...libraryFiltersConditions(filters, downloadedOnlyMode),
         downloadedOnlyMode ? isDownloaded() : undefined,
         searchText ? like(novelSchema.name, `%${searchText}%`) : undefined,
@@ -172,7 +180,7 @@ export const getLibraryNovelsForGlobalUpdate = (
     .where(
       and(
         eq(novelSchema.inLibrary, true),
-        eq(novelSchema.isLocal, false),
+        isNonLocalNovel(),
         ...categoryConditions({ includedCategoryIds, excludedCategoryIds }),
         ...smartUpdateConditions(smartUpdateFilters),
       ),
@@ -213,7 +221,7 @@ export const getLibraryWithCategory = async (
       and(
         eq(novelSchema.inLibrary, true),
         inArray(novelSchema.id, novelIds),
-        excludeLocalNovels ? eq(novelSchema.isLocal, false) : undefined,
+        excludeLocalNovels ? isNonLocalNovel() : undefined,
       ),
     )
     .all();
@@ -249,7 +257,7 @@ export const getUpcomingNovelsQuery = (
     .where(
       and(
         eq(novelSchema.inLibrary, true),
-        eq(novelSchema.isLocal, false),
+        isNonLocalNovel(),
         gte(novelSchema.nextUpdate, startOfToday),
         or(
           isNull(novelSchema.status),

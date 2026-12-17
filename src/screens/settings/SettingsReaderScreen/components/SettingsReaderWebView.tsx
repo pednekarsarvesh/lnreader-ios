@@ -1,5 +1,6 @@
-import { StatusBar, StyleSheet } from 'react-native';
-import { useEffect, useMemo, useRef } from 'react';
+import { Platform, StatusBar, StyleSheet } from 'react-native';
+import { useContext, useEffect, useMemo, useRef } from 'react';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import WebView from 'react-native-webview';
 
 import {
@@ -29,6 +30,17 @@ type WebViewPostEvent = {
   msg?: string;
 };
 
+const parseWebViewMessage = (raw: string): WebViewPostEvent | null => {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as WebViewPostEvent)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
 type SettingsReaderWebViewProps = {
   customCSS?: string;
   customJS?: string;
@@ -48,13 +60,15 @@ const SettingsReaderWebView = ({
   customJS,
 }: SettingsReaderWebViewProps) => {
   const theme = useTheme();
+  const topInset = useContext(SafeAreaInsetsContext)?.top ?? 0;
+  const statusBarHeight =
+    Platform.OS === 'ios' ? topInset : (StatusBar.currentHeight ?? 0);
   const webViewRef = useRef<WebView<object>>(null);
 
   const novel = {
     'artist': null,
     'author': 'LNReader-kun',
-    'cover':
-      'file:///storage/emulated/0/Android/data/com.rajarsheechatterjee.LNReader/files/Novels/lightnovelcave/16/cover.png?1717862123181',
+    'cover': '',
     'genres': 'Action,Hero',
     'id': 16,
     'inLibrary': 1,
@@ -100,7 +114,7 @@ const SettingsReaderWebView = ({
   ${getReaderCssTags(assetsUriPrefix)}
     <style>
     :root {
-      --StatusBar-currentHeight: ${StatusBar.currentHeight ?? 0}px;
+      --StatusBar-currentHeight: ${statusBarHeight}px;
       --readerSettings-theme: ${readerSettings.theme};
       --readerSettings-padding: ${readerSettings.padding}px;
       --readerSettings-textSize: ${readerSettings.textSize}px;
@@ -159,13 +173,17 @@ const SettingsReaderWebView = ({
       ref={webViewRef}
       originWhitelist={['*']}
       allowFileAccess={true}
+      allowFileAccessFromFileURLs={Platform.OS === 'ios' ? true : undefined}
       scalesPageToFit={true}
       showsVerticalScrollIndicator={false}
       javaScriptEnabled={true}
       style={[styles.webView, { backgroundColor: readerBackgroundColor }]}
       nestedScrollEnabled={true}
       onMessage={(ev: { nativeEvent: { data: string } }) => {
-        const event: WebViewPostEvent = JSON.parse(ev.nativeEvent.data);
+        const event = parseWebViewMessage(ev.nativeEvent.data);
+        if (!event) {
+          return;
+        }
         switch (event.type) {
           case 'hide':
             webViewRef.current?.injectJavaScript(
@@ -190,7 +208,7 @@ const SettingsReaderWebView = ({
               {
                 novelName: novel.name,
                 chapterName: chapter.name,
-                coverUri: novel.cover,
+                coverUri: novel.cover || undefined,
               },
               toNativeTtsSettings(readerSettings.tts),
             );

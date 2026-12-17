@@ -1,5 +1,6 @@
 import { getString } from '@i18n/translations';
 import NativeFile from '@modules/native-file';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import {
   LOCAL_PLUGIN_ID,
   reloadInstalledPlugins,
@@ -22,7 +23,8 @@ export type RestoreResult = {
 
 export const getMissingRestorePluginIds = async (pluginIds: string[]) => {
   const uniquePluginIds = [...new Set(pluginIds)].filter(
-    pluginId => pluginId !== LOCAL_PLUGIN_ID,
+    pluginId =>
+      pluginId !== LOCAL_PLUGIN_ID && pluginId !== LOCAL_FOLDER_EPUB_PLUGIN_ID,
   );
   const pluginAvailability = await Promise.all(
     uniquePluginIds.map(async pluginId => ({

@@ -30,6 +30,11 @@ interface UseChapterListStoreOptions {
   onStaleRows?: (start: number, end: number) => void;
 }
 
+const storeResetRevisions = new Map<string, number>();
+
+export const getChapterListStoreRevision = (storeId: string): number =>
+  storeResetRevisions.get(storeId) ?? 0;
+
 /**
  * Creates a native chapter store and keeps it in sync with the novel store using
  * the fewest calls: appended batches become one `setRows`, edits one
@@ -47,6 +52,7 @@ export const useChapterListStore = ({
   const [store] = useState<ChapterListStore>(createChapterListStore);
   useEffect(() => {
     return () => {
+      storeResetRevisions.delete(store.id);
       (store as { release?: () => void }).release?.();
     };
   }, [store]);
@@ -87,6 +93,10 @@ export const useChapterListStore = ({
     for (const op of planChapterListSync(snapshot.current, next)) {
       switch (op.type) {
         case 'reset':
+          storeResetRevisions.set(
+            store.id,
+            (storeResetRevisions.get(store.id) ?? 0) + 1,
+          );
           store.reset(op.total);
           break;
         case 'setRows':

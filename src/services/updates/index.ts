@@ -22,7 +22,10 @@ import type {
 } from '@services/backgroundTasks/contracts';
 import { reportLibraryUpdateProgress, syncWidgets } from '@services/widgets';
 import { getString } from '@i18n/translations';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { isDueForUpdate, toLocalDay } from './releaseSchedule';
+
+const LOCAL_PLUGIN_ID = 'local';
 
 const UPDATE_SOURCE_CONCURRENCY = 3;
 
@@ -132,6 +135,13 @@ const updateLibrary = async (
         libraryNovels = dueNovels;
       }
     }
+
+    libraryNovels = libraryNovels.filter(
+      novel =>
+        !novel.isLocal &&
+        novel.pluginId !== LOCAL_PLUGIN_ID &&
+        novel.pluginId !== LOCAL_FOLDER_EPUB_PLUGIN_ID,
+    );
 
     if (libraryNovels.length > 0) {
       MMKVStorage.set(LAST_UPDATE_TIME, dayjs().format('YYYY-MM-DD HH:mm:ss'));

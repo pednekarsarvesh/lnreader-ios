@@ -443,6 +443,14 @@ export default function GoogleDriveModal({
         </TouchableOpacity>
       </Dialog.Header>
       <Dialog.Content>{renderModal()}</Dialog.Content>
+      {backupModal === BackupModal.UNCONFIGURED ? (
+        <Dialog.Actions>
+          <Dialog.Action
+            title={getString('common.close')}
+            onPress={closeModal}
+          />
+        </Dialog.Actions>
+      ) : null}
     </Dialog.Root>
   );
 }

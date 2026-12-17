@@ -60,10 +60,13 @@ jobs:
               XCODE_APP="$candidate"
             fi
           done
-          if [ -n "$XCODE_APP" ]; then
-            echo "Selecting $XCODE_APP"
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          if [ -z "$XCODE_APP" ]; then
+            echo "Xcode 26 not found under /Applications/Xcode_26*.app"
+            ls -la /Applications
+            exit 1
           fi
+          echo "Selecting $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
           swift --version
 
@@ -73,7 +76,7 @@ jobs:
           path: |
             ios/Pods
             ~/Library/Caches/CocoaPods
-          key: ${{ runner.os }}-pods-xcode26-${{ hashFiles('ios/Podfile.lock', 'app.json', 'package.json') }}
+          key: ${{ runner.os }}-pods-xcode26-${{ hashFiles('pnpm-lock.yaml', 'package.json', 'app.json', 'plugins/*.js', 'modules/**/*.podspec') }}
           restore-keys: |
             ${{ runner.os }}-pods-xcode26-
 

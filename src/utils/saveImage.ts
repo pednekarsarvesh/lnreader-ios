@@ -1,7 +1,9 @@
+import { Platform, Share } from 'react-native';
 import {
   EncodingType,
   readAsStringAsync,
   StorageAccessFramework,
+  writeAsStringAsync,
 } from 'expo-file-system/legacy';
 
 import NativeFile from '@modules/native-file';
@@ -157,12 +159,92 @@ const copyLocalFile = async (
   await NativeFile.copyFile(path, destination);
 };
 
+const getIosTempDir = () =>
+  NativeFile.ExternalCachesDirectoryPath ||
+  NativeFile.DocumentDirectoryPath ||
+  NativeFile.ExternalDirectoryPath;
+
+const toFileUri = (path: string) => {
+  const normalized = path.startsWith('file://')
+    ? path
+    : `file://${path.startsWith('/') ? path : `/${path}`}`;
+  return encodeURI(normalized);
+};
+
+const parseDataUri = (uri: string) => {
+  const commaIndex = uri.indexOf(',');
+  const meta = uri.slice('data:'.length, commaIndex);
+  const payload = uri.slice(commaIndex + 1);
+  const [mimeType, ...params] = meta.split(';');
+  const isBase64 = params.some(param => param.toLowerCase() === 'base64');
+  const extension = extensionFromMimeSubtype(mimeType.split('/')[1] ?? '');
+  return { payload, isBase64, extension };
+};
+
+const saveImageOnIos = async ({
+  uri,
+  baseName,
+  requestInit,
+}: {
+  uri: string;
+  baseName: string;
+  requestInit?: ImageRequestInit;
+}): Promise<boolean> => {
+  const tempDir = getIosTempDir();
+  if (!tempDir) {
+    throw new Error('Temporary directory unavailable');
+  }
+  const safeBase = sanitizeFileName(baseName) || 'image';
+  const cleanupPaths: string[] = [];
+
+  try {
+    let sharePath: string;
+    if (uri.startsWith('data:')) {
+      const { payload, isBase64, extension } = parseDataUri(uri);
+      sharePath = `${tempDir}/${safeBase}.${extension}`;
+      cleanupPaths.push(sharePath);
+      await writeAsStringAsync(
+        toFileUri(sharePath),
+        isBase64 ? payload : decodeURIComponent(payload),
+        { encoding: isBase64 ? EncodingType.Base64 : EncodingType.UTF8 },
+      );
+    } else if (/^https?:/i.test(uri)) {
+      const downloadPath = `${tempDir}/${safeBase}.download`;
+      cleanupPaths.push(downloadPath);
+      await downloadFile(
+        uri,
+        downloadPath,
+        requestInit && { ...requestInit, headers: { ...requestInit.headers } },
+      );
+      const extension = await detectFileExtension(
+        downloadPath,
+        extensionFromUri(uri),
+      );
+      sharePath = `${tempDir}/${safeBase}.${extension}`;
+      cleanupPaths.push(sharePath);
+      await NativeFile.copyFile(downloadPath, sharePath);
+    } else {
+      const extension = await detectFileExtension(uri, extensionFromUri(uri));
+      sharePath = `${tempDir}/${safeBase}.${extension}`;
+      cleanupPaths.push(sharePath);
+      await NativeFile.copyFile(uri, sharePath);
+    }
+
+    const result = await Share.share({ url: toFileUri(sharePath) });
+    return result.action !== Share.dismissedAction;
+  } finally {
+    await Promise.all(
+      cleanupPaths.map(path => NativeFile.unlink(path).catch(() => undefined)),
+    );
+  }
+};
+
 /**
  * Asks for a folder and writes the image at `uri` into it as
  * `<baseName>.<ext>`. Handles remote URLs, local paths (with or without a
  * `file://` scheme) and `data:` URIs.
  *
- * @returns `false` when the user did not grant a folder.
+ * @returns `false` when the user did not grant a folder (or dismissed the iOS share sheet).
  */
 export const saveImage = async ({
   uri,
@@ -173,6 +255,10 @@ export const saveImage = async ({
   baseName: string;
   requestInit?: ImageRequestInit;
 }): Promise<boolean> => {
+  if (Platform.OS === 'ios') {
+    return saveImageOnIos({ uri, baseName, requestInit });
+  }
+
   const permissions =
     await StorageAccessFramework.requestDirectoryPermissionsAsync();
   if (!permissions.granted) {

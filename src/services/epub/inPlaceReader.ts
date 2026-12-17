@@ -10,6 +10,7 @@ import { getMMKVObject, setMMKVObject } from '@utils/mmkv/mmkv';
 import {
   buildInPlaceChapterRef,
   extractChapterDependencies,
+  extractCssDependencies,
   extractHtmlTitle,
   normalizeZipPath,
   parseContainerXml,
@@ -17,8 +18,11 @@ import {
   parseNavToc,
   parseNcxToc,
   parseOpfXml,
+  rewriteCssUrls,
   rewriteInPlaceChapterHtml,
+  safeDecodeUriComponent,
   stripEpubExtension,
+  toSafeFileUri,
 } from './inPlaceEpubParser';
 
 export const LINKED_EPUB_FOLDERS_KEY = 'LINKED_EPUB_FOLDERS';
@@ -33,11 +37,27 @@ const INTERNAL_DOCUMENTS_PREFIXES = [
   'in-place-epub/',
 ];
 
+const COVER_EXTENSIONS = [
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.svg',
+  '.avif',
+  '.bmp',
+  '.cover',
+] as const;
+
 const MAX_CACHED_CHAPTER_DIRS = 6;
+const MAX_CSS_IMPORTS = 32;
 const naturalCollator = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: 'base',
 });
+
+const recentChapterDirsByBook = new Map<string, string[]>();
+const bookCacheLocks = new Map<string, Promise<void>>();
 
 export interface LinkedEpubFolder {
   id: string;
@@ -80,6 +100,79 @@ const fnv1aHash = (value: string): string => {
 const getExtension = (entryPath: string, fallback = '.bin'): string => {
   const match = entryPath.match(/\.([a-zA-Z0-9]{1,8})$/);
   return match ? `.${match[1].toLowerCase()}` : fallback;
+};
+
+const escapeBasicHtml = (value: string): string =>
+  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+export const canonicalizeEpubUriForDedup = (uri: string): string => {
+  const withoutScheme = uri.replace(/^file:\/\//i, '');
+  const decoded = safeDecodeUriComponent(withoutScheme);
+  return decoded.replace(/^\/private\/var\//, '/var/').replace(/\/+$/, '');
+};
+
+export const resolveInPlaceEpubPath = async (
+  pathOrUri: string,
+): Promise<string> => {
+  if (Platform.OS !== 'ios' || !NativeFile.DocumentDirectoryPath) {
+    return pathOrUri;
+  }
+  const isFileUri = /^file:\/\//i.test(pathOrUri);
+  const rawPath = isFileUri
+    ? safeDecodeUriComponent(pathOrUri.slice('file://'.length))
+    : pathOrUri;
+  const match = rawPath.match(
+    /\/Containers\/Data\/Application\/[^/]+\/Documents\/(.+)$/,
+  );
+  if (!match) {
+    return pathOrUri;
+  }
+  try {
+    if (await NativeFile.exists(pathOrUri)) {
+      return pathOrUri;
+    }
+  } catch {
+    // Try relocated Documents path below
+  }
+  const relocatedPosix = `${NativeFile.DocumentDirectoryPath.replace(/\/+$/, '')}/${match[1]}`;
+  try {
+    if (await NativeFile.exists(relocatedPosix)) {
+      return isFileUri ? toSafeFileUri(relocatedPosix) : relocatedPosix;
+    }
+  } catch {
+    // Keep original path if relocated file is absent
+  }
+  return pathOrUri;
+};
+
+const getEpubFingerprint = async (epubPathOrUri: string): Promise<string> => {
+  try {
+    const size = await NativeFile.fileSize(epubPathOrUri);
+    return Number.isFinite(size) && size > 0 ? String(size) : '0';
+  } catch {
+    return '0';
+  }
+};
+
+const withBookCacheLock = async <T>(
+  bookDir: string,
+  task: () => Promise<T>,
+): Promise<T> => {
+  const previous = bookCacheLocks.get(bookDir) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  bookCacheLocks.set(bookDir, current);
+  await previous.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+    if (bookCacheLocks.get(bookDir) === current) {
+      bookCacheLocks.delete(bookDir);
+    }
+  }
 };
 
 const readArchiveTextIfExists = async (
@@ -165,7 +258,7 @@ export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
       const uri = await NativeFile.pickDocument('application/epub+zip');
       if (uri) {
         const cleanUri = uri.split('?')[0];
-        const rawName = decodeURIComponent(
+        const rawName = safeDecodeUriComponent(
           cleanUri.split('/').pop() || 'book.epub',
         );
         picked = [
@@ -235,13 +328,17 @@ export const listLinkedFileEpubEntries = async (
 ): Promise<FolderEpubEntry[]> => {
   const entries: FolderEpubEntry[] = [];
   for (const file of files) {
-    const cover = await resolveCachedCoverIfPresent(file.uri);
+    const resolvedUri = await resolveInPlaceEpubPath(file.uri);
+    const cover = await resolveCachedCoverIfPresent(
+      resolvedUri,
+      file.size > 0 ? String(file.size) : undefined,
+    );
     entries.push({
       id: file.id,
       name: file.name,
       fileName: file.fileName,
       path: file.path,
-      uri: file.uri,
+      uri: resolvedUri,
       relativePath: file.fileName,
       size: file.size,
       modifiedAt: file.modifiedAt,
@@ -278,13 +375,35 @@ export const ensureDefaultIosFilesFolder = async (
 
 const resolveCachedCoverIfPresent = async (
   epubTarget: string,
+  expectedFingerprint?: string,
 ): Promise<string | undefined> => {
   const coversDir = `${getCacheRoot()}/covers`;
   const bookKey = fnv1aHash(epubTarget);
-  for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.cover']) {
+  const metaPath = `${coversDir}/${bookKey}.meta.json`;
+
+  if (expectedFingerprint && expectedFingerprint !== '0') {
+    try {
+      if (await NativeFile.exists(metaPath)) {
+        const meta = JSON.parse(await NativeFile.readFile(metaPath)) as {
+          fingerprint?: string;
+          coverPath?: string;
+        };
+        if (meta.fingerprint && meta.fingerprint !== expectedFingerprint) {
+          return undefined;
+        }
+        if (meta.coverPath && (await NativeFile.exists(meta.coverPath))) {
+          return toSafeFileUri(meta.coverPath);
+        }
+      }
+    } catch {
+      // Fall back to extension scan
+    }
+  }
+
+  for (const ext of COVER_EXTENSIONS) {
     const candidate = `${coversDir}/${bookKey}${ext}`;
     if (await NativeFile.exists(candidate)) {
-      return `file://${candidate}`;
+      return toSafeFileUri(candidate);
     }
   }
   return undefined;
@@ -305,7 +424,7 @@ const listRawFolderEpubs = async (
       uri:
         item.path.startsWith('content://') || item.path.startsWith('file://')
           ? item.path
-          : `file://${item.path}`,
+          : toSafeFileUri(item.path),
       relativePath: item.name,
       size: 0,
       modifiedAt: 0,
@@ -337,7 +456,10 @@ export const listFolderEpubEntries = async (
       );
       for (const file of sorted) {
         const targetUri = file.uri || file.path;
-        const cover = await resolveCachedCoverIfPresent(targetUri);
+        const cover = await resolveCachedCoverIfPresent(
+          targetUri,
+          file.size > 0 ? String(file.size) : undefined,
+        );
         allEntries.push({
           id: `${folder.id}:${fnv1aHash(targetUri)}`,
           name: stripEpubExtension(file.name),
@@ -360,15 +482,34 @@ export const listFolderEpubEntries = async (
   return allEntries;
 };
 
-const pruneBookChapterCache = async (bookCacheDir: string): Promise<void> => {
+const touchRecentChapterDir = (bookDir: string, chapterDirName: string) => {
+  const list = recentChapterDirsByBook.get(bookDir) ?? [];
+  const next = list.filter(name => name !== chapterDirName);
+  next.push(chapterDirName);
+  recentChapterDirsByBook.set(bookDir, next);
+  return next;
+};
+
+const pruneBookChapterCache = async (
+  bookCacheDir: string,
+  activeChapterDirName: string,
+): Promise<void> => {
   try {
+    const recent = touchRecentChapterDir(bookCacheDir, activeChapterDirName);
     const dirs = await NativeFile.readDir(bookCacheDir);
     const cacheDirs = dirs.filter(item => item.isDirectory);
     if (cacheDirs.length <= MAX_CACHED_CHAPTER_DIRS) {
       return;
     }
+    const recentIndex = new Map(recent.map((name, idx) => [name, idx]));
+    const evictable = cacheDirs
+      .filter(dir => dir.name !== activeChapterDirName)
+      .sort(
+        (a, b) =>
+          (recentIndex.get(a.name) ?? -1) - (recentIndex.get(b.name) ?? -1),
+      );
     const staleCount = cacheDirs.length - MAX_CACHED_CHAPTER_DIRS;
-    for (const dir of cacheDirs.slice(0, staleCount)) {
+    for (const dir of evictable.slice(0, staleCount)) {
       await NativeFile.unlink(dir.path).catch(() => {});
     }
   } catch {
@@ -379,7 +520,9 @@ const pruneBookChapterCache = async (bookCacheDir: string): Promise<void> => {
 export const openAndParseInPlaceEpub = async (
   epubPathOrUri: string,
 ): Promise<SourceNovel> => {
-  const handle = await NativeZipArchive.openArchive(epubPathOrUri);
+  const resolvedEpubTarget = await resolveInPlaceEpubPath(epubPathOrUri);
+  const fingerprint = await getEpubFingerprint(resolvedEpubTarget);
+  const handle = await NativeZipArchive.openArchive(resolvedEpubTarget);
   try {
     const containerXml = await readArchiveTextIfExists(
       handle,
@@ -421,22 +564,38 @@ export const openAndParseInPlaceEpub = async (
     }
 
     const fallbackFileName = stripEpubExtension(
-      decodeURIComponent(epubPathOrUri.split('/').pop() || 'Untitled EPUB'),
+      safeDecodeUriComponent(
+        resolvedEpubTarget.split('/').pop() || 'Untitled EPUB',
+      ),
     );
 
-    let coverUri = await resolveCachedCoverIfPresent(epubPathOrUri);
+    let coverUri = await resolveCachedCoverIfPresent(
+      resolvedEpubTarget,
+      fingerprint,
+    );
     if (!coverUri && opf.coverPath) {
       try {
         const coverExt = getExtension(opf.coverPath, '.cover');
         const coversDir = `${getCacheRoot()}/covers`;
         await NativeFile.mkdir(coversDir);
-        const coverDest = `${coversDir}/${fnv1aHash(epubPathOrUri)}${coverExt}`;
+        const bookKey = fnv1aHash(resolvedEpubTarget);
+        for (const ext of COVER_EXTENSIONS) {
+          const oldPath = `${coversDir}/${bookKey}${ext}`;
+          if (await NativeFile.exists(oldPath)) {
+            await NativeFile.unlink(oldPath).catch(() => {});
+          }
+        }
+        const coverDest = `${coversDir}/${bookKey}${coverExt}`;
         await NativeZipArchive.extractArchiveFile(
           handle,
           opf.coverPath,
           coverDest,
         );
-        coverUri = `file://${coverDest}`;
+        await NativeFile.writeFile(
+          `${coversDir}/${bookKey}.meta.json`,
+          JSON.stringify({ fingerprint, coverPath: coverDest }),
+        ).catch(() => {});
+        coverUri = toSafeFileUri(coverDest);
       } catch {
         // Optional cover extraction failure should never block reading
       }
@@ -480,7 +639,9 @@ export const loadInPlaceEpubChapter = async (
     throw new Error(`Invalid in-place EPUB chapter reference: ${chapterRef}`);
   }
 
-  const handle = await NativeZipArchive.openArchive(parsed.epubPath);
+  const resolvedEpubPath = await resolveInPlaceEpubPath(parsed.epubPath);
+  const fingerprint = await getEpubFingerprint(resolvedEpubPath);
+  const handle = await NativeZipArchive.openArchive(resolvedEpubPath);
   try {
     const rawHtml = await readArchiveTextIfExists(handle, parsed.entryPath);
     if (rawHtml === null) {
@@ -490,57 +651,118 @@ export const loadInPlaceEpubChapter = async (
     }
 
     const deps = extractChapterDependencies(rawHtml, parsed.entryPath);
-    const cssBlocks: string[] = [];
+
+    const visitedCss = new Set<string>();
+    const orderedCssEntries: { entryPath: string; cssText: string }[] = [];
+    const cssAssetPaths = new Set<string>();
+
+    const loadCssWithImports = async (cssEntryPath: string) => {
+      const normalized = normalizeZipPath(cssEntryPath);
+      if (
+        !normalized ||
+        visitedCss.has(normalized) ||
+        visitedCss.size >= MAX_CSS_IMPORTS
+      ) {
+        return;
+      }
+      visitedCss.add(normalized);
+      const css = await readArchiveTextIfExists(handle, normalized);
+      if (!css) {
+        return;
+      }
+      const cssDeps = extractCssDependencies(css, normalized);
+      for (const imp of cssDeps.importPaths) {
+        await loadCssWithImports(imp);
+      }
+      for (const assetPath of cssDeps.assetPaths) {
+        cssAssetPaths.add(assetPath);
+      }
+      orderedCssEntries.push({ entryPath: normalized, cssText: css });
+    };
+
     for (const cssPath of deps.cssPaths) {
-      const css = await readArchiveTextIfExists(handle, cssPath);
-      if (css) {
-        cssBlocks.push(css);
-      }
+      await loadCssWithImports(cssPath);
     }
 
-    const imageUriByEntryPath: Record<string, string> = {};
-    if (deps.imagePaths.length > 0) {
-      const bookDir = `${getCacheRoot()}/chapters/${fnv1aHash(parsed.epubPath)}`;
-      const chapterDir = `${bookDir}/${fnv1aHash(parsed.entryPath)}`;
-      await NativeFile.mkdir(chapterDir);
+    const allAssetPaths = Array.from(
+      new Set([...deps.imagePaths, ...cssAssetPaths]),
+    );
+    const bookDir = `${getCacheRoot()}/chapters/${fnv1aHash(resolvedEpubPath)}`;
+    const chapterDirName = fnv1aHash(parsed.entryPath);
+    const chapterDir = `${bookDir}/${chapterDirName}`;
+    const assetUriByEntryPath: Record<string, string> = {};
 
-      for (let i = 0; i < deps.imagePaths.length; i++) {
-        const imgEntry = deps.imagePaths[i];
-        const ext = getExtension(imgEntry, '.img');
-        const destPath = `${chapterDir}/img_${fnv1aHash(imgEntry)}${ext}`;
-        try {
-          if (!(await NativeFile.exists(destPath))) {
-            if (await NativeZipArchive.archiveEntryExists(handle, imgEntry)) {
-              await NativeZipArchive.extractArchiveFile(
-                handle,
-                imgEntry,
-                destPath,
-              );
+    if (allAssetPaths.length > 0) {
+      await withBookCacheLock(bookDir, async () => {
+        const fingerprintPath = `${bookDir}/.fingerprint`;
+        if (fingerprint !== '0') {
+          let storedFingerprint: string | null = null;
+          try {
+            if (await NativeFile.exists(fingerprintPath)) {
+              storedFingerprint = (
+                await NativeFile.readFile(fingerprintPath)
+              ).trim();
             }
+          } catch {
+            storedFingerprint = null;
           }
-          if (await NativeFile.exists(destPath)) {
-            imageUriByEntryPath[imgEntry] = `file://${destPath}`;
+          if (storedFingerprint && storedFingerprint !== fingerprint) {
+            await NativeFile.unlink(bookDir).catch(() => {});
+            recentChapterDirsByBook.delete(bookDir);
           }
-        } catch {
-          // Skip broken image reference without blocking text
         }
-      }
 
-      void pruneBookChapterCache(bookDir);
+        await NativeFile.mkdir(chapterDir);
+        if (fingerprint !== '0') {
+          await NativeFile.writeFile(fingerprintPath, fingerprint).catch(
+            () => {},
+          );
+        }
+
+        for (let i = 0; i < allAssetPaths.length; i++) {
+          const assetEntry = allAssetPaths[i];
+          const ext = getExtension(assetEntry, '.img');
+          const destPath = `${chapterDir}/img_${fnv1aHash(assetEntry)}${ext}`;
+          try {
+            if (!(await NativeFile.exists(destPath))) {
+              if (
+                await NativeZipArchive.archiveEntryExists(handle, assetEntry)
+              ) {
+                await NativeZipArchive.extractArchiveFile(
+                  handle,
+                  assetEntry,
+                  destPath,
+                );
+              }
+            }
+            if (await NativeFile.exists(destPath)) {
+              assetUriByEntryPath[assetEntry] = toSafeFileUri(destPath);
+            }
+          } catch {
+            // Skip broken asset reference without blocking text
+          }
+        }
+
+        await pruneBookChapterCache(bookDir, chapterDirName);
+      });
     }
+
+    const cssBlocks = orderedCssEntries.map(({ entryPath, cssText }) =>
+      rewriteCssUrls(cssText, entryPath, assetUriByEntryPath, true),
+    );
 
     const titleFallback = extractHtmlTitle(rawHtml);
     const html = rewriteInPlaceChapterHtml({
       rawHtml,
       chapterEntryPath: parsed.entryPath,
       cssBlocks,
-      imageUriByEntryPath,
+      imageUriByEntryPath: assetUriByEntryPath,
     });
 
     if (html.trim()) {
       return html;
     }
-    return titleFallback ? `<p>${titleFallback}</p>` : '';
+    return titleFallback ? `<p>${escapeBasicHtml(titleFallback)}</p>` : '';
   } finally {
     await NativeZipArchive.closeArchive(handle).catch(() => {});
   }

@@ -1,0 +1,59 @@
+# Enforce LF line endings across all text files (matches .oxfmtrc.json and upstream CI)
+* text=auto eol=lf
+
+# Source, config, and docs
+*.sh text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.jsx text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.swift text eol=lf
+*.podspec text eol=lf
+*.gradle text eol=lf
+*.kt text eol=lf
+*.java text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.h text eol=lf
+*.m text eol=lf
+*.mm text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.xml text eol=lf
+*.plist text eol=lf
+*.pbxproj text eol=lf
+
+# Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.sqlite binary
+*.db binary
+*.epub binary
+*.zip binary
+*.ipa binary
+*.apk binary
+*.jar binary
+*.keystore binary
+*.so binary
+*.a binary
+*.xcarchive binary

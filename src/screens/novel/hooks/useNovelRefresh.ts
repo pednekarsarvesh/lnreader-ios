@@ -2,6 +2,8 @@ import { useCallback, useState } from 'react';
 import { NovelInfo } from '@database/types';
 import { BackgroundTaskEnqueuer } from '@services/backgroundTasks';
 import { updateNovel } from '@services/updates/LibraryUpdateQueries';
+import { refreshInPlaceEpubNovel } from '@database/queries/NovelQueries';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { getString } from '@i18n/translations';
 import { showToast } from '@utils/showToast';
 import { useLibraryActions } from '@components/Context/LibraryContext';
@@ -29,14 +31,22 @@ export const useNovelRefresh = ({
       return;
     }
 
+    if (novel.pluginId === 'local') {
+      return;
+    }
+
     setUpdating(true);
     try {
-      await updateNovel(novel.pluginId, novel.path, novel.id, {
-        downloadNewChapters,
-        refreshNovelMetadata,
-        enqueue,
-        manual: true,
-      });
+      if (novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
+        await refreshInPlaceEpubNovel(novel.id, novel.path, novel.pluginId);
+      } else {
+        await updateNovel(novel.pluginId, novel.path, novel.id, {
+          downloadNewChapters,
+          refreshNovelMetadata,
+          enqueue,
+          manual: true,
+        });
+      }
       await Promise.all([
         reloadNovel(),
         novel.inLibrary ? refetchLibrary() : Promise.resolve(),

@@ -1,6 +1,7 @@
 import React, {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -13,6 +14,7 @@ import {
   StatusBar,
   StyleSheet,
 } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import WebView from 'react-native-webview';
 import * as Linking from 'expo-linking';
 import color from 'color';
@@ -93,12 +95,36 @@ type WebViewReaderProps = {
   searchTextRef: React.MutableRefObject<string>;
 };
 
-const onLogMessage = (payload: { nativeEvent: { data: string } }) => {
-  const dataPayload = JSON.parse(payload.nativeEvent.data);
+const parseWebViewMessage = (raw: string): WebViewPostEvent | null => {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as WebViewPostEvent)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const safeDecodeUri = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+const onLogMessage = (
+  payload: { nativeEvent: { data: string } },
+  parsed?: WebViewPostEvent | null,
+) => {
+  const dataPayload = parsed ?? parseWebViewMessage(payload.nativeEvent.data);
   if (dataPayload) {
     if (dataPayload.type === 'console') {
       /* oxlint-disable no-console */
-      console.info(`[Console] ${JSON.stringify(dataPayload.msg, null, 2)}`);
+      console.info(
+        `[Console] ${JSON.stringify((dataPayload as { msg?: unknown }).msg, null, 2)}`,
+      );
     }
   }
 };
@@ -203,6 +229,7 @@ type ReaderShell = {
   readerSettings: ChapterReaderSettings;
   generalSettings: ChapterGeneralSettings;
   batteryLevel: number;
+  statusBarHeight: number;
 };
 
 const WebViewReader: React.FC<WebViewReaderProps> = ({
@@ -232,6 +259,9 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     refetch,
   } = useChapterContext();
   const theme = useTheme();
+  const topInset = useContext(SafeAreaInsetsContext)?.top ?? 0;
+  const statusBarHeight =
+    Platform.OS === 'ios' ? topInset : (StatusBar.currentHeight ?? 0);
   const openNovelLink = useNovelLinkNavigation(novel);
   // Custom code snippets apply from the next chapter on, like before chapters
   // were swapped into the loaded page.
@@ -581,6 +611,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     readerSettings: readReaderSettings(),
     generalSettings: readGeneralSettings(),
     batteryLevel: lastKnownBatteryLevel,
+    statusBarHeight,
   });
 
   const [shell, setShell] = useState(() =>
@@ -758,7 +789,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
               ${getReaderCssTags(assetsUriPrefix)}
               <style>
               :root {
-                --StatusBar-currentHeight: ${StatusBar.currentHeight ?? 0}px;
+                --StatusBar-currentHeight: ${shell.statusBarHeight}px;
                 --readerSettings-theme: ${initialReaderSettings.theme};
                 --readerSettings-padding: ${initialReaderSettings.padding}px;
                 --readerSettings-textSize: ${initialReaderSettings.textSize}px;
@@ -938,7 +969,10 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
           return;
         }
         iosTempShellPathRef.current = nextPath;
-        setIosShellFile({ html: source.html, uri: `file://${nextPath}` });
+        setIosShellFile({
+          html: source.html,
+          uri: encodeURI(`file://${nextPath}`),
+        });
         if (prevPath && prevPath !== nextPath) {
           void NativeFile.unlink(prevPath).catch(() => {});
         }
@@ -967,7 +1001,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     if (Platform.OS !== 'ios' || shell.key.baseUrl) {
       return source;
     }
-    if (iosShellFile && iosShellFile.html === source.html) {
+    if (iosShellFile) {
       return iosShellFile.uri ? { uri: iosShellFile.uri } : source;
     }
     return undefined;
@@ -982,8 +1016,17 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
       NativeFile.DocumentDirectoryPath ||
       '/'
     ).replace(/\/+$/, '');
-    return `file://${base}/`;
+    return encodeURI(`file://${base}/`);
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'ios' || !shellReadyRef.current) {
+      return;
+    }
+    webViewRef.current?.injectJavaScript(
+      `document.documentElement.style.setProperty('--StatusBar-currentHeight', '${statusBarHeight}px'); true;`,
+    );
+  }, [statusBarHeight, webViewRef]);
 
   const sourceRef = useRef(activeSource);
   useEffect(() => {
@@ -1028,10 +1071,21 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     }
     let uri = src;
     if (/^file:/i.test(src)) {
-      // The page is plugin content, so only images of downloaded chapters
-      // may be copied out of the app's storage.
-      const path = decodeURIComponent(src.replace(/^file:\/\//i, ''));
-      if (!path.startsWith(`${NOVEL_STORAGE}/`) || path.includes('..')) {
+      // The page is plugin or in-place EPUB content, so only images of
+      // downloaded chapters or cached in-place EPUB assets may be saved.
+      const rawPath = src
+        .replace(/^file:\/\/(?:localhost)?/i, '')
+        .split(/[?#]/)[0];
+      const path = safeDecodeUri(rawPath);
+      const cacheBase =
+        NativeFile.ExternalCachesDirectoryPath ||
+        NativeFile.DocumentDirectoryPath ||
+        NativeFile.ExternalDirectoryPath;
+      const inPlaceCacheDir = cacheBase ? `${cacheBase}/in-place-epub` : '';
+      const isAllowedPath =
+        path.startsWith(`${NOVEL_STORAGE}/`) ||
+        (inPlaceCacheDir && path.startsWith(`${inPlaceCacheDir}/`));
+      if (!isAllowedPath || path.split(/[\\/]/).includes('..')) {
         showToast(getString('readerScreen.imageNotSaved'));
         return;
       }
@@ -1093,8 +1147,11 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
             afterChapterShown();
           }}
           onMessage={(ev: { nativeEvent: { data: string } }) => {
-            __DEV__ && onLogMessage(ev);
-            const event: WebViewPostEvent = JSON.parse(ev.nativeEvent.data);
+            const event = parseWebViewMessage(ev.nativeEvent.data);
+            if (!event) {
+              return;
+            }
+            __DEV__ && onLogMessage(ev, event);
             switch (event.type) {
               case 'link':
                 linkHandlers().handlePage(event.data);

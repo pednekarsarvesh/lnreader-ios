@@ -1,5 +1,11 @@
-import { memo, useEffect, useMemo, useRef } from 'react';
-import { NativeEventEmitter, NativeModules, StatusBar } from 'react-native';
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  NativeEventEmitter,
+  NativeModules,
+  Platform,
+  StatusBar,
+} from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import WebView from 'react-native-webview';
 import color from 'color';
 import { getString } from '@i18n/translations';
@@ -7,12 +13,14 @@ import { MMKVStorage } from '@utils/mmkv/mmkv';
 import {
   CHAPTER_GENERAL_SETTINGS,
   CHAPTER_READER_SETTINGS,
+  type ChapterReaderSettings,
   useChapterGeneralSettings,
   useChapterReaderSettings,
 } from '@hooks/persisted/useSettings';
 
-import { getBatteryLevelSync } from 'react-native-device-info';
-import * as Speech from 'expo-speech';
+import { getBatteryLevel } from 'react-native-device-info';
+import { useTtsSession } from '@screens/reader/hooks/useTtsSession';
+import type { TtsSettings } from '@modules/nitro-tts';
 import { dummyHTML } from './dummies';
 import { useTheme } from '@hooks/persisted';
 import {
@@ -25,16 +33,34 @@ import {
 
 type WebViewPostEvent = {
   type: string;
-  data?: { [key: string]: string | number };
+  data?: unknown;
+  msg?: unknown;
 };
 
-const onLogMessage = (payload: { nativeEvent: { data: string } }) => {
-  const dataPayload = JSON.parse(payload.nativeEvent.data);
-  if (dataPayload) {
-    if (dataPayload.type === 'console') {
-      /* oxlint-disable no-console */
-      console.info(`[Console] ${JSON.stringify(dataPayload.msg, null, 2)}`);
-    }
+const parseWebViewMessage = (raw: string): WebViewPostEvent | null => {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as WebViewPostEvent)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const toNativeTtsSettings = (
+  settings: ChapterReaderSettings['tts'],
+): TtsSettings => ({
+  engineName: settings?.engine?.name,
+  voiceIdentifier: settings?.voice?.identifier,
+  rate: settings?.rate ?? 1,
+  pitch: settings?.pitch ?? 1,
+});
+
+const onLogMessage = (dataPayload: WebViewPostEvent) => {
+  if (dataPayload.type === 'console') {
+    /* oxlint-disable no-console */
+    console.info(`[Console] ${JSON.stringify(dataPayload.msg, null, 2)}`);
   }
 };
 
@@ -43,13 +69,10 @@ const deviceInfoEmitter = new NativeEventEmitter<{
   RNDeviceInfo_batteryLevelDidChange: [number];
 }>(RNDeviceInfo);
 
-const assetsUriPrefix = getReaderAssetsUriPrefix();
-
 const novel = {
   'artist': null,
   'author': 'LNReader-kun',
-  'cover':
-    'file:///storage/emulated/0/Android/data/com.rajarsheechatterjee.LNReader/files/Novels/lightnovelcave/16/cover.png?1717862123181',
+  'cover': '',
   'genres': 'Action,Hero',
   'id': 16,
   'inLibrary': 1,
@@ -82,9 +105,60 @@ const chapter = {
 const SettingsWebView = () => {
   const webViewRef = useRef<WebView>(null) as any;
   const theme = useTheme();
+  const topInset = useContext(SafeAreaInsetsContext)?.top ?? 0;
+  const statusBarHeight =
+    Platform.OS === 'ios' ? topInset : (StatusBar.currentHeight ?? 0);
+  const assetsUriPrefix = useMemo(() => getReaderAssetsUriPrefix(), []);
   const settings = useChapterReaderSettings();
   const generalSettings = useChapterGeneralSettings();
-  const batteryLevel = useMemo(() => getBatteryLevelSync(), []);
+  const [batteryLevel, setBatteryLevel] = useState(1);
+  const {
+    command: runTtsCommand,
+    loadAndPlay,
+    progress: ttsProgress,
+    state: ttsState,
+    updateSettings: updateTtsSettings,
+  } = useTtsSession();
+
+  useEffect(() => {
+    let active = true;
+    getBatteryLevel()
+      .then(level => {
+        if (active) {
+          setBatteryLevel(level);
+          webViewRef.current?.injectJavaScript(
+            `if (window.reader?.batteryLevel) { window.reader.batteryLevel.val = ${level}; } true;`,
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    updateTtsSettings(toNativeTtsSettings(settings.tts));
+  }, [settings.tts, updateTtsSettings]);
+
+  useEffect(() => {
+    webViewRef.current?.injectJavaScript(`
+      window.tts?.setPlaybackState?.(${JSON.stringify(ttsState)});
+      true;
+    `);
+    if (ttsState === 'completed') {
+      webViewRef.current?.injectJavaScript('window.tts?.complete?.(); true;');
+    }
+  }, [ttsState]);
+
+  useEffect(() => {
+    if (ttsProgress.total > 0) {
+      webViewRef.current?.injectJavaScript(`
+        window.tts?.setActiveIndex?.(${ttsProgress.index});
+        true;
+      `);
+    }
+  }, [ttsProgress]);
 
   useEffect(() => {
     const mmkvListener = MMKVStorage.addOnValueChangedListener(key => {
@@ -161,7 +235,7 @@ const SettingsWebView = () => {
     () => `
   <style>
     :root {
-      --StatusBar-currentHeight: ${StatusBar.currentHeight ?? 0}px;
+      --StatusBar-currentHeight: ${statusBarHeight}px;
       --readerSettings-theme: ${settings.theme};
       --readerSettings-padding: ${settings.padding}px;
       --readerSettings-textSize: ${settings.textSize}px;
@@ -191,6 +265,8 @@ const SettingsWebView = () => {
   </style>
   `,
     [
+      assetsUriPrefix,
+      statusBarHeight,
       settings.theme,
       customCSS,
       settings.fontFamily,
@@ -258,7 +334,7 @@ const SettingsWebView = () => {
 
                               var initialReaderConfig = ${JSON.stringify({
                                 readerSettings: settings,
-                                chapterGeneralSettings: settings,
+                                chapterGeneralSettings: generalSettings,
                                 novel,
                                 chapter,
                                 nextChapter: undefined,
@@ -315,12 +391,9 @@ const SettingsWebView = () => {
             `,
     }),
     [
+      assetsUriPrefix,
       webViewCSS,
-      generalSettings.showScrollPercentage,
-      generalSettings.showBatteryAndTime,
-      generalSettings.verticalSeekbar,
-      generalSettings.bionicReading,
-      generalSettings.pageReader,
+      generalSettings,
       batteryLevel,
       preparedDummyHTML,
       settings,
@@ -333,13 +406,17 @@ const SettingsWebView = () => {
       ref={webViewRef}
       style={{ backgroundColor: settings.theme }}
       allowFileAccess={true}
+      allowFileAccessFromFileURLs={Platform.OS === 'ios' ? true : undefined}
       originWhitelist={['*']}
       scalesPageToFit={true}
       showsVerticalScrollIndicator={false}
       javaScriptEnabled={true}
       onMessage={(ev: { nativeEvent: { data: string } }) => {
-        __DEV__ && onLogMessage(ev);
-        const event: WebViewPostEvent = JSON.parse(ev.nativeEvent.data);
+        const event = parseWebViewMessage(ev.nativeEvent.data);
+        if (!event) {
+          return;
+        }
+        __DEV__ && onLogMessage(event);
         switch (event.type) {
           case 'hide':
             break;
@@ -349,22 +426,46 @@ const SettingsWebView = () => {
             break;
           case 'save':
             break;
+          case 'tts-queue': {
+            const payload = event.data as
+              | { queue?: unknown; startIndex?: unknown }
+              | undefined;
+            const queue = Array.isArray(payload?.queue)
+              ? payload.queue.filter(
+                  (item): item is string =>
+                    typeof item === 'string' && item.trim().length > 0,
+                )
+              : [];
+            const startIndex =
+              typeof payload?.startIndex === 'number' ? payload.startIndex : 0;
+            void loadAndPlay(
+              queue,
+              startIndex,
+              {
+                novelName: novel.name,
+                chapterName: chapter.name,
+              },
+              toNativeTtsSettings(settings.tts),
+            );
+            break;
+          }
           case 'speak':
             if (event.data && typeof event.data === 'string') {
-              Speech.speak(event.data, {
-                onDone() {
-                  webViewRef.current?.injectJavaScript('tts.next?.()');
+              void loadAndPlay(
+                [event.data],
+                0,
+                {
+                  novelName: novel.name,
+                  chapterName: chapter.name,
                 },
-                voice: settings.tts?.voice?.identifier,
-                pitch: settings.tts?.pitch || 1,
-                rate: settings.tts?.rate || 1,
-              });
+                toNativeTtsSettings(settings.tts),
+              );
             } else {
               webViewRef.current?.injectJavaScript('tts.next?.()');
             }
             break;
           case 'stop-speak':
-            Speech.stop();
+            runTtsCommand('stop');
             break;
         }
       }}

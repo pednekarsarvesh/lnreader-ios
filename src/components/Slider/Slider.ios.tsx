@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AccessibilityActionEvent,
   GestureResponderEvent,
   LayoutChangeEvent,
   StyleProp,
@@ -87,6 +88,32 @@ const Slider: React.FC<SliderProps> = ({
     [onValueChange],
   );
 
+  const handleAccessibilityAction = useCallback(
+    (event: AccessibilityActionEvent) => {
+      if (disabled) return;
+      const delta = step && step > 0 ? step : (safeMax - min) / 10;
+      const next =
+        event.nativeEvent.actionName === 'increment'
+          ? normalizeValue(lastValue.current + delta)
+          : event.nativeEvent.actionName === 'decrement'
+            ? normalizeValue(lastValue.current - delta)
+            : lastValue.current;
+      if (next !== lastValue.current) {
+        emitChange(next);
+        onSlidingComplete?.(next);
+      }
+    },
+    [
+      disabled,
+      emitChange,
+      min,
+      normalizeValue,
+      onSlidingComplete,
+      safeMax,
+      step,
+    ],
+  );
+
   const handleLayout = (event: LayoutChangeEvent) => {
     setTrackWidth(event.nativeEvent.layout.width);
   };
@@ -109,10 +136,13 @@ const Slider: React.FC<SliderProps> = ({
       testID={testID}
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="adjustable"
+      accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+      onAccessibilityAction={handleAccessibilityAction}
       accessibilityValue={{ min, max: safeMax, now: boundedValue }}
       onLayout={handleLayout}
       onStartShouldSetResponder={() => !disabled}
       onMoveShouldSetResponder={() => !disabled}
+      onResponderTerminationRequest={() => false}
       onResponderGrant={e => {
         emitChange(valueFromEvent(e));
       }}
@@ -123,6 +153,9 @@ const Slider: React.FC<SliderProps> = ({
         const next = valueFromEvent(e);
         emitChange(next);
         onSlidingComplete?.(next);
+      }}
+      onResponderTerminate={() => {
+        onSlidingComplete?.(lastValue.current);
       }}
       style={[styles.container, style]}
     >

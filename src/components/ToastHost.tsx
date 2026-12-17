@@ -1,6 +1,7 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Platform, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import { FullWindowOverlay } from 'react-native-screens';
 import { useTheme } from '@hooks/persisted';
 import { subscribeToasts } from '@utils/toastBridge';
 
@@ -40,7 +41,7 @@ export const ToastHost: React.FC = () => {
     return null;
   }
 
-  return (
+  const content = (
     <View
       pointerEvents="none"
       style={[styles.container, { bottom: Math.max(bottom, 16) + 56 }]}
@@ -60,6 +61,12 @@ export const ToastHost: React.FC = () => {
       </View>
     </View>
   );
+
+  if (Platform.OS === 'ios') {
+    return <FullWindowOverlay>{content}</FullWindowOverlay>;
+  }
+
+  return content;
 };
 
 const styles = StyleSheet.create({

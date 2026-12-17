@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import {
   FlatList,
   Image,
@@ -24,6 +25,7 @@ import {
   addLinkedEpubFiles,
   addLinkedEpubFolder,
   BUILTIN_IOS_FILES_FOLDER_ID,
+  canonicalizeEpubUriForDedup,
   clearLinkedEpubFiles,
   ensureDefaultIosFilesFolder,
   type FolderEpubEntry,
@@ -66,6 +68,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const scanRequestIdRef = useRef(0);
 
   const allFolders = useMemo(
     () => (builtinFolder ? [builtinFolder, ...folders] : folders),
@@ -98,8 +101,12 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
           getString('filesFolders.linkedFilesChip'),
         ),
       ]);
-      const seenUris = new Set(folderEntries.map(item => item.uri));
-      const uniqueFiles = fileEntries.filter(item => !seenUris.has(item.uri));
+      const seenUris = new Set(
+        folderEntries.map(item => canonicalizeEpubUriForDedup(item.uri)),
+      );
+      const uniqueFiles = fileEntries.filter(
+        item => !seenUris.has(canonicalizeEpubUriForDedup(item.uri)),
+      );
       return [...uniqueFiles, ...folderEntries];
     },
     [],
@@ -110,36 +117,46 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
       targetFolders: readonly LinkedEpubFolder[],
       targetFiles: readonly LinkedEpubFile[],
     ) => {
+      const requestId = ++scanRequestIdRef.current;
       setRefreshing(true);
       try {
         const scanned = await loadAllEntries(targetFolders, targetFiles);
-        setEntries(scanned);
+        if (requestId === scanRequestIdRef.current) {
+          setEntries(scanned);
+        }
       } catch (error) {
-        showToast(error instanceof Error ? error.message : String(error));
+        if (requestId === scanRequestIdRef.current) {
+          showToast(error instanceof Error ? error.message : String(error));
+        }
       } finally {
-        setRefreshing(false);
+        if (requestId === scanRequestIdRef.current) {
+          setRefreshing(false);
+        }
       }
     },
     [loadAllEntries],
   );
 
-  useEffect(() => {
-    let active = true;
-    void loadAllEntries(allFolders, linkedFiles)
-      .then(scanned => {
-        if (active) {
-          setEntries(scanned);
-        }
-      })
-      .catch(error => {
-        if (active) {
-          showToast(error instanceof Error ? error.message : String(error));
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [allFolders, linkedFiles, loadAllEntries]);
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      const requestId = ++scanRequestIdRef.current;
+      void loadAllEntries(allFolders, linkedFiles)
+        .then(scanned => {
+          if (active && requestId === scanRequestIdRef.current) {
+            setEntries(scanned);
+          }
+        })
+        .catch(error => {
+          if (active && requestId === scanRequestIdRef.current) {
+            showToast(error instanceof Error ? error.message : String(error));
+          }
+        });
+      return () => {
+        active = false;
+      };
+    }, [allFolders, linkedFiles, loadAllEntries]),
+  );
 
   const handleAddFolder = useCallback(async () => {
     try {
@@ -561,7 +578,7 @@ const FilesFoldersScreen = ({ navigation }: FilesFoldersScreenProps) => {
         }
       />
 
-      {allFolders.length > 0 || linkedFiles.length > 0 ? (
+      {folders.length > 0 || linkedFiles.length > 0 || entries.length > 0 ? (
         <View style={styles.footerBar}>
           <View style={styles.footerActions}>
             <View style={styles.footerButton}>

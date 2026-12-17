@@ -111,9 +111,10 @@
       "bundleIdentifier": "com.rajarsheechatterjee.LNReader",
       "supportsTablet": true,
       "infoPlist": {
-        "UIBackgroundModes": ["audio"],
+        "UIBackgroundModes": ["audio", "fetch", "processing"],
         "UIFileSharingEnabled": true,
         "LSSupportsOpeningDocumentsInPlace": true,
+        "NSFaceIDUsageDescription": "Allow LNReader to unlock your library with Face ID.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true
         }

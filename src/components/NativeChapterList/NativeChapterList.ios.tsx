@@ -28,6 +28,8 @@ import {
   type HighlightedVisibilityChangeEvent,
 } from '@modules/nitro-chapter-list';
 import type { ThemeColors } from '@theme/types';
+import { getString } from '@i18n/translations';
+import { getChapterListStoreRevision } from './useChapterListStore';
 
 type ChapterListSnapshot = ReturnType<
   NonNullable<ReturnType<typeof getJsChapterListStore>>['getSnapshot']
@@ -342,13 +344,67 @@ const NativeChapterList = ({
 
   const flatListRef = useRef<FlatList<ChapterRow | undefined>>(null);
   const didInitialScroll = useRef(false);
-  const lastRequestedBatchEnd = useRef(0);
+  const initialRangeRequestedRef = useRef(false);
+  const headerHeightRef = useRef(0);
+  const pendingScrollToIndexRef = useRef<{
+    index: number;
+    viewPosition: number;
+    retries: number;
+  } | null>(null);
+  const scrollRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const lastVisibilityRef = useRef<HighlightedVisibility | null>(null);
   const isDrawer = variant === 'drawer';
 
+  const revision = getChapterListStoreRevision(storeId);
+  const requestTrackerRef = useRef({
+    storeId,
+    revision,
+    totalCount: snapshot.totalCount,
+    loadedCount: snapshot.rowIndexById.size,
+    firstId: snapshot.rows[0]?.id,
+    lastEnd: 0,
+    lastRequestedAt: 0,
+  });
+
   useEffect(() => {
-    lastRequestedBatchEnd.current = 0;
+    didInitialScroll.current = false;
+    initialRangeRequestedRef.current = false;
   }, [storeId]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRetryTimerRef.current) {
+        clearTimeout(scrollRetryTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const tracker = requestTrackerRef.current;
+    const wasReset =
+      tracker.storeId !== storeId ||
+      tracker.revision !== revision ||
+      tracker.totalCount !== snapshot.totalCount ||
+      snapshot.rowIndexById.size < tracker.loadedCount ||
+      snapshot.rows[0]?.id !== tracker.firstId;
+    if (wasReset) {
+      tracker.lastEnd = 0;
+      tracker.lastRequestedAt = 0;
+    }
+    tracker.storeId = storeId;
+    tracker.revision = revision;
+    tracker.totalCount = snapshot.totalCount;
+    tracker.loadedCount = snapshot.rowIndexById.size;
+    tracker.firstId = snapshot.rows[0]?.id;
+  }, [
+    revision,
+    snapshot.rowIndexById.size,
+    snapshot.rows,
+    snapshot.totalCount,
+    storeId,
+  ]);
 
   useImperativeHandle(
     ref,
@@ -356,6 +412,17 @@ const NativeChapterList = ({
       scrollToIndex: ({ index, animated = true, viewPosition = 0 }) => {
         if (snapshot.rows.length === 0) return;
         const clamped = Math.max(0, Math.min(index, snapshot.rows.length - 1));
+        if (snapshot.rows[clamped] === undefined) {
+          onRequestRange(
+            Math.max(0, clamped - 10),
+            Math.min(snapshot.totalCount, clamped + batchSize),
+          );
+        }
+        pendingScrollToIndexRef.current = {
+          index: clamped,
+          viewPosition,
+          retries: 0,
+        };
         flatListRef.current?.scrollToIndex({
           index: clamped,
           animated,
@@ -363,41 +430,114 @@ const NativeChapterList = ({
         });
       },
       scrollToOffset: ({ offset, animated = true }) => {
+        pendingScrollToIndexRef.current = null;
         flatListRef.current?.scrollToOffset({ offset, animated });
       },
       scrollToEnd: ({ animated = true } = {}) => {
+        pendingScrollToIndexRef.current = null;
         flatListRef.current?.scrollToEnd({ animated });
       },
     }),
-    [snapshot.rows.length],
+    [batchSize, onRequestRange, snapshot.rows, snapshot.totalCount],
   );
 
   useEffect(() => {
     if (
-      !didInitialScroll.current &&
-      initialPosition !== undefined &&
-      initialPosition >= 0 &&
-      snapshot.rows.length > initialPosition
+      didInitialScroll.current ||
+      initialPosition === undefined ||
+      initialPosition < 0 ||
+      snapshot.rows.length <= initialPosition
     ) {
-      didInitialScroll.current = true;
-      requestAnimationFrame(() => {
-        flatListRef.current?.scrollToIndex({
-          index: initialPosition,
-          animated: false,
-          viewPosition: 0,
-        });
-      });
+      return;
     }
-  }, [initialPosition, snapshot.rows.length]);
+    if (snapshot.rows[initialPosition] === undefined) {
+      if (!initialRangeRequestedRef.current) {
+        initialRangeRequestedRef.current = true;
+        onRequestRange(
+          Math.max(0, initialPosition - 10),
+          Math.min(snapshot.totalCount, initialPosition + batchSize),
+        );
+      }
+      return;
+    }
+    didInitialScroll.current = true;
+    pendingScrollToIndexRef.current = {
+      index: initialPosition,
+      viewPosition: 0,
+      retries: 0,
+    };
+    const frameId = requestAnimationFrame(() => {
+      flatListRef.current?.scrollToIndex({
+        index: initialPosition,
+        animated: false,
+        viewPosition: 0,
+      });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [
+    batchSize,
+    initialPosition,
+    onRequestRange,
+    snapshot.rows,
+    snapshot.totalCount,
+  ]);
 
   const highlightedIndex =
     snapshot.highlightedId !== undefined
       ? snapshot.rowIndexById.get(snapshot.highlightedId)
       : undefined;
 
+  // FlatList/VirtualizedList captures onViewableItemsChanged at mount; read
+  // the latest store state and callbacks through a ref so resets and updates
+  // never talk to a stale closure.
+  const viewabilityStateRef = useRef({
+    storeId,
+    revision,
+    totalCount: snapshot.totalCount,
+    loadedCount: snapshot.rowIndexById.size,
+    rowsLength: snapshot.rows.length,
+    firstId: snapshot.rows[0]?.id,
+    batchSize,
+    isDrawer,
+    highlightedIndex,
+    onRequestRange,
+    onHighlightedVisibilityChange,
+  });
+  viewabilityStateRef.current = {
+    storeId,
+    revision,
+    totalCount: snapshot.totalCount,
+    loadedCount: snapshot.rowIndexById.size,
+    rowsLength: snapshot.rows.length,
+    firstId: snapshot.rows[0]?.id,
+    batchSize,
+    isDrawer,
+    highlightedIndex,
+    onRequestRange,
+    onHighlightedVisibilityChange,
+  };
+
   const handleViewableItemsChanged = useCallback(
     ({ viewableItems }: { viewableItems: ChapterViewToken[] }) => {
       if (!viewableItems.length) return;
+      const latest = viewabilityStateRef.current;
+      const tracker = requestTrackerRef.current;
+      if (
+        tracker.storeId !== latest.storeId ||
+        tracker.revision !== latest.revision ||
+        tracker.totalCount !== latest.totalCount ||
+        latest.loadedCount < tracker.loadedCount ||
+        latest.firstId !== tracker.firstId
+      ) {
+        tracker.storeId = latest.storeId;
+        tracker.revision = latest.revision;
+        tracker.totalCount = latest.totalCount;
+        tracker.loadedCount = latest.loadedCount;
+        tracker.firstId = latest.firstId;
+        tracker.lastEnd = 0;
+        tracker.lastRequestedAt = 0;
+      }
+
       let maxVisible = 0;
       let minVisible = Number.MAX_SAFE_INTEGER;
       let hasUndefined = false;
@@ -411,48 +551,52 @@ const NativeChapterList = ({
         }
       }
 
-      if (hasUndefined || maxVisible + 20 >= snapshot.rows.length) {
+      if (hasUndefined || maxVisible + 20 >= latest.rowsLength) {
         const nextEnd = Math.min(
-          snapshot.totalCount,
-          Math.max(maxVisible + batchSize, batchSize),
+          latest.totalCount,
+          Math.max(maxVisible + latest.batchSize, latest.batchSize),
         );
-        if (nextEnd > lastRequestedBatchEnd.current) {
-          lastRequestedBatchEnd.current = nextEnd;
-          onRequestRange(Math.max(0, minVisible), nextEnd);
+        const now = Date.now();
+        const shouldRetryPlaceholder =
+          hasUndefined && now - tracker.lastRequestedAt > 1000;
+        if (nextEnd > tracker.lastEnd || shouldRetryPlaceholder) {
+          tracker.lastEnd = Math.max(tracker.lastEnd, nextEnd);
+          tracker.lastRequestedAt = now;
+          latest.onRequestRange(Math.max(0, minVisible), nextEnd);
         }
       }
 
       if (
-        isDrawer &&
-        onHighlightedVisibilityChange &&
-        highlightedIndex !== undefined &&
+        latest.isDrawer &&
+        latest.onHighlightedVisibilityChange &&
+        latest.highlightedIndex !== undefined &&
         minVisible <= maxVisible
       ) {
         const nextState: HighlightedVisibility =
-          highlightedIndex < minVisible
+          latest.highlightedIndex < minVisible
             ? 'above'
-            : highlightedIndex > maxVisible
+            : latest.highlightedIndex > maxVisible
               ? 'below'
               : 'visible';
         if (lastVisibilityRef.current !== nextState) {
           lastVisibilityRef.current = nextState;
-          onHighlightedVisibilityChange(nextState);
+          latest.onHighlightedVisibilityChange(nextState);
         }
       }
     },
-    [
-      batchSize,
-      highlightedIndex,
-      isDrawer,
-      onHighlightedVisibilityChange,
-      onRequestRange,
-      snapshot.rows.length,
-      snapshot.totalCount,
-    ],
+    [],
   );
 
   const viewabilityConfig = useMemo(
     () => ({ itemVisiblePercentThreshold: 10 }),
+    [],
+  );
+
+  const a11yStrings = useMemo(
+    () => ({
+      downloadA11yLabel: getString('novelScreen.chapterDownloadA11y'),
+      deleteA11yLabel: getString('novelScreen.chapterDeleteA11y'),
+    }),
     [],
   );
 
@@ -473,8 +617,8 @@ const NativeChapterList = ({
           snapshot.highlightedId !== undefined &&
           item.id === snapshot.highlightedId
         }
-        downloadA11yLabel="Download chapter"
-        deleteA11yLabel="Delete chapter"
+        downloadA11yLabel={a11yStrings.downloadA11yLabel}
+        deleteA11yLabel={a11yStrings.deleteA11yLabel}
         onChapterPress={onChapterPress}
         onChapterLongPress={onChapterLongPress}
         onDownloadPress={onDownloadPress}
@@ -482,6 +626,8 @@ const NativeChapterList = ({
       />
     ),
     [
+      a11yStrings.deleteA11yLabel,
+      a11yStrings.downloadA11yLabel,
       isDrawer,
       isLocal,
       onChapterLongPress,
@@ -504,6 +650,20 @@ const NativeChapterList = ({
     [contentPaddingBottom, contentPaddingTop],
   );
 
+  const listHeader = useMemo(
+    () =>
+      header ? (
+        <View
+          onLayout={event => {
+            headerHeightRef.current = event.nativeEvent.layout.height;
+          }}
+        >
+          {header}
+        </View>
+      ) : undefined,
+    [header],
+  );
+
   return (
     <AnimatedFlatList
       ref={flatListRef}
@@ -513,7 +673,7 @@ const NativeChapterList = ({
         item ? String(item.id) : `empty-${index}`
       }
       renderItem={renderItem}
-      ListHeaderComponent={header ? <>{header}</> : undefined}
+      ListHeaderComponent={listHeader}
       contentContainerStyle={contentContainerStyle}
       onScroll={onScroll as never}
       scrollEventThrottle={16}
@@ -522,18 +682,39 @@ const NativeChapterList = ({
       windowSize={11}
       onViewableItemsChanged={handleViewableItemsChanged}
       viewabilityConfig={viewabilityConfig}
-      onScrollToIndexFailed={({ index }) => {
+      onScrollToIndexFailed={({ index, averageItemLength }) => {
+        const rowHeight = averageItemLength > 0 ? averageItemLength : 60;
+        const estimatedOffset = Math.max(
+          0,
+          headerHeightRef.current + index * rowHeight,
+        );
         flatListRef.current?.scrollToOffset({
-          offset: Math.max(0, index * 64),
+          offset: estimatedOffset,
           animated: false,
         });
+        const pending = pendingScrollToIndexRef.current;
+        if (pending && pending.index === index && pending.retries < 2) {
+          pending.retries += 1;
+          if (scrollRetryTimerRef.current) {
+            clearTimeout(scrollRetryTimerRef.current);
+          }
+          scrollRetryTimerRef.current = setTimeout(() => {
+            flatListRef.current?.scrollToIndex({
+              index,
+              animated: false,
+              viewPosition: pending.viewPosition,
+            });
+          }, 50);
+        }
       }}
       refreshControl={
         onRefresh ? (
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
-            progressViewOffset={refreshOffset}
+            progressViewOffset={
+              refreshOffset > 0 ? refreshOffset : contentPaddingTop
+            }
             tintColor={theme.primary}
             colors={[theme.primary]}
           />

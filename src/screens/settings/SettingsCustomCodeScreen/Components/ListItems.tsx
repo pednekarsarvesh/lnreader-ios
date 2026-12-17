@@ -3,7 +3,7 @@ import { useTheme } from '@hooks/persisted';
 import { getString } from '@i18n/translations';
 import Icon from '@react-native-vector-icons/material-design-icons';
 import { memo, useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import { Text } from 'react-native-paper';
 
 type RuleCardProps = {
@@ -194,7 +194,7 @@ const styles = StyleSheet.create({
   },
   ruleText: {
     flex: 1,
-    fontFamily: 'monospace',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     fontSize: 14,
     lineHeight: 20,
   },

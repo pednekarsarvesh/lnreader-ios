@@ -13,6 +13,15 @@ const INLINE_NODE_NAMES = new Set([
   'MARK',
 ]);
 
+const NON_READABLE_NODE_NAMES = new Set([
+  'STYLE',
+  'SCRIPT',
+  'NOSCRIPT',
+  'TEMPLATE',
+  'HEAD',
+  'TITLE',
+]);
+
 const nodeName = (node: AnyNode) =>
   node.type === 'text'
     ? '#text'
@@ -24,6 +33,7 @@ const isElement = (node: AnyNode): node is Element => node.type === 'tag';
 
 const isReadable = (element: Element) => {
   const name = element.name.toUpperCase();
+  if (NON_READABLE_NODE_NAMES.has(name)) return false;
   if (name !== 'SPAN' && INLINE_NODE_NAMES.has(name)) return false;
   if (element.childNodes.length === 0) return false;
   return element.childNodes.every(child =>
@@ -55,6 +65,9 @@ const collectReadableText = (
   element: Element,
   queue: string[],
 ) => {
+  if (NON_READABLE_NODE_NAMES.has(element.name.toUpperCase())) {
+    return;
+  }
   if (isReadable(element)) {
     const readable = $(element).clone();
     readable.find('br').replaceWith(' ');

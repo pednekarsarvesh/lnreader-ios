@@ -19,6 +19,10 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
   private var state: TtsPlaybackState = .idle
   private var activeUtterance: AVSpeechUtterance?
   private var expectContinuation = false
+  private var settingsDirtyWhilePaused = false
+  private var resumeAfterInterruption = false
+  private var interruptionObserver: NSObjectProtocol?
+  private var routeChangeObserver: NSObjectProtocol?
   private var sleepTimerMode: TtsSleepTimerMode?
   private var remainingSeconds = 0
   private var remainingChapters = 0
@@ -37,6 +41,71 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     super.init()
     synthesizer.delegate = self
     _ = remoteCommands
+    registerAudioSessionObservers()
+  }
+
+  deinit {
+    if let interruptionObserver {
+      NotificationCenter.default.removeObserver(interruptionObserver)
+    }
+    if let routeChangeObserver {
+      NotificationCenter.default.removeObserver(routeChangeObserver)
+    }
+  }
+
+  private func registerAudioSessionObservers() {
+    let center = NotificationCenter.default
+    interruptionObserver = center.addObserver(
+      forName: AVAudioSession.interruptionNotification,
+      object: AVAudioSession.sharedInstance(),
+      queue: .main
+    ) { [weak self] notification in
+      self?.handleAudioInterruption(notification)
+    }
+    routeChangeObserver = center.addObserver(
+      forName: AVAudioSession.routeChangeNotification,
+      object: AVAudioSession.sharedInstance(),
+      queue: .main
+    ) { [weak self] notification in
+      self?.handleAudioRouteChange(notification)
+    }
+  }
+
+  private func handleAudioInterruption(_ notification: Notification) {
+    guard let info = notification.userInfo,
+          let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+          let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+      return
+    }
+    switch type {
+    case .began:
+      let wasPlaying = state == .playing
+      pausePlayback(manual: false)
+      if wasPlaying {
+        resumeAfterInterruption = true
+      }
+    case .ended:
+      let rawOptions = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+      let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+      let shouldResume = resumeAfterInterruption && options.contains(.shouldResume)
+      resumeAfterInterruption = false
+      if shouldResume && !paragraphs.isEmpty {
+        play()
+      }
+    @unknown default:
+      break
+    }
+  }
+
+  private func handleAudioRouteChange(_ notification: Notification) {
+    guard let info = notification.userInfo,
+          let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+          let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
+      return
+    }
+    if reason == .oldDeviceUnavailable && state == .playing {
+      pausePlayback(manual: true)
+    }
   }
 
   func load(
@@ -58,6 +127,8 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     metadata = nextMetadata
     settings = nextSettings
     expectContinuation = options.expectContinuation
+    settingsDirtyWhilePaused = false
+    resumeAfterInterruption = false
     state = .paused
     emitProgress()
     emitState()
@@ -69,18 +140,34 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
       fail("Load a paragraph queue before starting TTS.")
       return
     }
-    if synthesizer.isPaused {
+    resumeAfterInterruption = false
+    if synthesizer.isPaused && !settingsDirtyWhilePaused {
+      do {
+        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+        try AVAudioSession.sharedInstance().setActive(true)
+      } catch {
+        fail("Unable to activate the audio session: \(error.localizedDescription)")
+        return
+      }
       synthesizer.continueSpeaking()
       state = .playing
       startDurationTimerIfNeeded()
       emitState()
       return
     }
+    settingsDirtyWhilePaused = false
     speakCurrent()
   }
 
   func pause() {
+    pausePlayback(manual: true)
+  }
+
+  private func pausePlayback(manual: Bool) {
     precondition(Thread.isMainThread)
+    if manual {
+      resumeAfterInterruption = false
+    }
     guard state == .playing else { return }
     synthesizer.pauseSpeaking(at: .immediate)
     sleepTimer?.invalidate()
@@ -96,6 +183,8 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     currentIndex = 0
     metadata = nil
     expectContinuation = false
+    settingsDirtyWhilePaused = false
+    resumeAfterInterruption = false
     cancelSleepTimer()
     state = .idle
     nowPlaying.clear()
@@ -142,7 +231,10 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     let shouldResume = state == .playing
     settings = nextSettings
     if shouldResume {
+      settingsDirtyWhilePaused = false
       speakCurrent()
+    } else if synthesizer.isPaused || state == .paused {
+      settingsDirtyWhilePaused = true
     }
   }
 
@@ -217,13 +309,20 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     _ synthesizer: AVSpeechSynthesizer,
     didFinish utterance: AVSpeechUtterance
   ) {
-    guard utterance === activeUtterance else { return }
-    activeUtterance = nil
-    if currentIndex >= paragraphs.count - 1 {
-      completeQueue()
+    let handleFinish = {
+      guard utterance === self.activeUtterance else { return }
+      self.activeUtterance = nil
+      if self.currentIndex >= self.paragraphs.count - 1 {
+        self.completeQueue()
+      } else {
+        self.currentIndex += 1
+        self.speakCurrent()
+      }
+    }
+    if Thread.isMainThread {
+      handleFinish()
     } else {
-      currentIndex += 1
-      speakCurrent()
+      DispatchQueue.main.async(execute: handleFinish)
     }
   }
 
@@ -231,12 +330,21 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     _ synthesizer: AVSpeechSynthesizer,
     didCancel utterance: AVSpeechUtterance
   ) {
-    if utterance === activeUtterance {
-      activeUtterance = nil
+    let handleCancel = {
+      if utterance === self.activeUtterance {
+        self.activeUtterance = nil
+      }
+    }
+    if Thread.isMainThread {
+      handleCancel()
+    } else {
+      DispatchQueue.main.async(execute: handleCancel)
     }
   }
 
   private func speakCurrent() {
+    precondition(Thread.isMainThread)
+    settingsDirtyWhilePaused = false
     interruptSpeech()
     do {
       let audioSession = AVAudioSession.sharedInstance()
@@ -278,18 +386,22 @@ final class TtsPlaybackCoordinator: NSObject, AVSpeechSynthesizerDelegate {
     interruptSpeech()
     sleepTimer?.invalidate()
     sleepTimer = nil
+    var expiredAtBoundary = false
     if sleepTimerMode == .chapters {
       remainingChapters = max(0, remainingChapters - 1)
       if remainingChapters == 0 {
         sleepTimerMode = nil
         chapterTimerExpired = true
+        expiredAtBoundary = true
       }
       emitSleepTimer()
     }
     state = expectContinuation ? .loading : .completed
     emitState()
     if !expectContinuation {
-      cancelSleepTimer()
+      if !expiredAtBoundary {
+        cancelSleepTimer()
+      }
       try? AVAudioSession.sharedInstance().setActive(
         false,
         options: .notifyOthersOnDeactivation
