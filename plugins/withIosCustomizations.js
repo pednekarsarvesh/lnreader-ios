@@ -82,10 +82,7 @@ const patchExpoModulesJsiForSwift62 = projectRoot => {
   }
 
   let contents = fs.readFileSync(jsObjectPath, 'utf8');
-  if (
-    contents.includes('UncheckedSendable(slot)') ||
-    contents.includes('nonisolated(unsafe) let slot')
-  ) {
+  if (contents.includes('UncheckedSendable(slot)')) {
     return;
   }
 
