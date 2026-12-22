@@ -6,6 +6,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  Platform,
   StyleProp,
   StyleSheet,
   Text,
@@ -53,12 +54,20 @@ import { LibraryScreenProps } from '@navigators/types';
 import { History, NovelInfo } from '@database/types';
 import * as DocumentPicker from 'expo-document-picker';
 import { backgroundTasks } from '@services/backgroundTasks';
+import {
+  hasLinkedEpubFolders,
+  linkInPlaceEpubFilesToLibrary,
+  linkInPlaceEpubFolderToLibrary,
+  syncLinkedEpubFoldersToLibrary,
+} from '@services/epub/inPlaceLibrarySync';
 import useImport from '@hooks/persisted/useImport';
 import { ThemeColors } from '@theme/types';
 import { useLibraryContext } from '@components/Context/LibraryContext';
 import xor from 'lodash-es/xor';
 import { SelectionContext } from './SelectionContext';
 import { getLibraryCategoryIndex } from './constants/constants';
+
+let isSyncingLinkedFolders = false;
 
 type State = NavigationState<{
   key: string;
@@ -203,13 +212,132 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
     }
   }, [currentNovels, navigation]);
 
-  const pickAndImport = useCallback(() => {
-    DocumentPicker.getDocumentAsync({
-      type: 'application/epub+zip',
-      copyToCacheDirectory: false,
-      multiple: true,
-    }).then(importNovel);
-  }, [importNovel]);
+  const activeCategoryId = categories[index]?.id;
+  const [linkedFoldersAvailable, setLinkedFoldersAvailable] = useState(() =>
+    Platform.OS === 'ios' ? hasLinkedEpubFolders() : false,
+  );
+
+  const pickAndImport = useCallback(
+    async (categoryId?: number) => {
+      if (Platform.OS === 'ios') {
+        try {
+          const result = await linkInPlaceEpubFilesToLibrary(
+            categoryId ?? activeCategoryId,
+          );
+          if (result.cancelled) {
+            return;
+          }
+          showToast(
+            getString('libraryScreen.extraMenu.epubLinkedResult', {
+              added: result.added,
+              skipped: result.skipped,
+              failed: result.failed,
+            }),
+          );
+          if (result.added > 0) {
+            refetchLibrary();
+          }
+        } catch (err) {
+          showToast(
+            getString('libraryScreen.extraMenu.epubLinkFailed', {
+              error: getErrorMessage(err),
+            }),
+          );
+        }
+        return;
+      }
+
+      DocumentPicker.getDocumentAsync({
+        type: 'application/epub+zip',
+        copyToCacheDirectory: false,
+        multiple: true,
+      }).then(importNovel);
+    },
+    [activeCategoryId, importNovel, refetchLibrary],
+  );
+
+  const linkEpubFolder = useCallback(
+    async (categoryId?: number) => {
+      if (Platform.OS !== 'ios') {
+        return;
+      }
+      try {
+        const result = await linkInPlaceEpubFolderToLibrary(
+          categoryId ?? activeCategoryId,
+        );
+        setLinkedFoldersAvailable(hasLinkedEpubFolders());
+        if (result.cancelled) {
+          return;
+        }
+        showToast(
+          getString('libraryScreen.extraMenu.epubLinkedResult', {
+            added: result.added,
+            skipped: result.skipped,
+            failed: result.failed,
+          }),
+        );
+        if (result.added > 0) {
+          refetchLibrary();
+        }
+      } catch (err) {
+        showToast(
+          getString('libraryScreen.extraMenu.epubLinkFailed', {
+            error: getErrorMessage(err),
+          }),
+        );
+      }
+    },
+    [activeCategoryId, refetchLibrary],
+  );
+
+  const syncEpubFolders = useCallback(
+    async ({ quiet = false }: { quiet?: boolean } = {}) => {
+      if (Platform.OS !== 'ios' || isSyncingLinkedFolders) {
+        return;
+      }
+      isSyncingLinkedFolders = true;
+      try {
+        const result = await syncLinkedEpubFoldersToLibrary();
+        setLinkedFoldersAvailable(hasLinkedEpubFolders());
+        if (!quiet || result.added > 0) {
+          showToast(
+            getString('libraryScreen.extraMenu.epubLinkedResult', {
+              added: result.added,
+              skipped: result.skipped,
+              failed: result.failed,
+            }),
+          );
+        }
+        if (result.added > 0) {
+          refetchLibrary();
+        }
+      } catch (err) {
+        if (!quiet) {
+          showToast(
+            getString('libraryScreen.extraMenu.epubLinkFailed', {
+              error: getErrorMessage(err),
+            }),
+          );
+        }
+      } finally {
+        isSyncingLinkedFolders = false;
+      }
+    },
+    [refetchLibrary],
+  );
+
+  useEffect(() => {
+    if (Platform.OS !== 'ios') {
+      return;
+    }
+    return navigation.addListener('focus', () => {
+      const hasFolders = hasLinkedEpubFolders();
+      setLinkedFoldersAvailable(hasFolders);
+      if (hasFolders) {
+        void syncEpubFolders({ quiet: true });
+      }
+    });
+  }, [navigation, syncEpubFolders]);
 
   const searchLower = useMemo(() => searchText.toLowerCase(), [searchText]);
 
@@ -291,6 +419,9 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
             categoryName={route.name}
             novels={novels}
             pickAndImport={pickAndImport}
+            linkEpubFolder={linkEpubFolder}
+            syncEpubFolders={syncEpubFolders}
+            hasLinkedFolders={linkedFoldersAvailable}
             navigation={navigation}
             historyByNovelId={historyByNovelId}
             showContinueReadingButton={showContinueReadingButton}
@@ -304,6 +435,9 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
       showContinueReadingButton,
       navigation,
       pickAndImport,
+      linkEpubFolder,
+      syncEpubFolders,
+      linkedFoldersAvailable,
       searchText,
       searchLower,
       styles.globalSearchBtn,
@@ -369,8 +503,8 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
     [selectedNovelIds.length, currentNovels],
   );
 
-  const menuButtons = useMemo(
-    () => [
+  const menuButtons = useMemo(() => {
+    const buttons = [
       {
         title: getString('libraryScreen.extraMenu.updateLibrary'),
         onPress: () => backgroundTasks.enqueue({ name: 'UPDATE_LIBRARY' }),
@@ -389,15 +523,45 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
       },
       {
         title: getString('libraryScreen.extraMenu.importEpub'),
-        onPress: pickAndImport,
+        onPress: () => {
+          void pickAndImport(activeCategoryId);
+        },
       },
-      {
-        title: getString('libraryScreen.extraMenu.openRandom'),
-        onPress: openRandom,
-      },
-    ],
-    [categories, index, pickAndImport, openRandom],
-  );
+    ];
+
+    if (Platform.OS === 'ios') {
+      buttons.push({
+        title: getString('libraryScreen.extraMenu.linkEpubFolder'),
+        onPress: () => {
+          void linkEpubFolder(activeCategoryId);
+        },
+      });
+      if (linkedFoldersAvailable) {
+        buttons.push({
+          title: getString('libraryScreen.extraMenu.syncEpubFolders'),
+          onPress: () => {
+            void syncEpubFolders({ quiet: false });
+          },
+        });
+      }
+    }
+
+    buttons.push({
+      title: getString('libraryScreen.extraMenu.openRandom'),
+      onPress: openRandom,
+    });
+
+    return buttons;
+  }, [
+    activeCategoryId,
+    categories,
+    index,
+    linkEpubFolder,
+    linkedFoldersAvailable,
+    openRandom,
+    pickAndImport,
+    syncEpubFolders,
+  ]);
 
   const handleFABPress = useCallback(() => {
     if (history?.[0]) {
@@ -547,13 +711,32 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
             theme={theme}
             icon="Σ(ಠ_ಠ)"
             description={getString('libraryScreen.emptyCategory')}
-            actions={[
-              {
-                iconName: 'compass-outline',
-                title: getString('browse'),
-                onPress: () => navigation.navigate('Browse'),
-              },
-            ]}
+            actions={
+              Platform.OS === 'ios'
+                ? [
+                    {
+                      iconName: 'compass-outline',
+                      title: getString('browse'),
+                      onPress: () => navigation.navigate('Browse'),
+                    },
+                    {
+                      iconName: 'folder-open-outline',
+                      title: getString(
+                        'libraryScreen.extraMenu.linkEpubFolder',
+                      ),
+                      onPress: () => {
+                        void linkEpubFolder(activeCategoryId);
+                      },
+                    },
+                  ]
+                : [
+                    {
+                      iconName: 'compass-outline',
+                      title: getString('browse'),
+                      onPress: () => navigation.navigate('Browse'),
+                    },
+                  ]
+            }
           />
         )}
       </SelectionContext.Provider>

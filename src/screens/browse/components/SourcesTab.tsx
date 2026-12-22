@@ -229,74 +229,12 @@ export const SourcesTab = memo(
       [navigation, onOpenPlugins, openLatest, openSource, theme, togglePin],
     );
 
-    const isSearching = entries[0]?.key === 'search-results-header';
-
-    const listHeaderComponent = useMemo(
-      () =>
-        isSearching ? null : (
-          <Pressable
-            accessibilityRole="button"
-            android_ripple={{ color: theme.rippleColor }}
-            onPress={() => navigation.navigate('FilesFolders')}
-            style={styles.sourceRow}
-          >
-            <View style={styles.sourceMainContent}>
-              <View
-                style={[
-                  styles.icon,
-                  {
-                    backgroundColor: theme.secondaryContainer,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  },
-                ]}
-              >
-                <Text
-                  style={{ color: theme.onSecondaryContainer, fontSize: 18 }}
-                >
-                  📁
-                </Text>
-              </View>
-              <View style={styles.details}>
-                <Text style={[styles.name, { color: theme.onSurface }]}>
-                  {getString('filesFolders.title')}
-                </Text>
-                <Text
-                  style={[
-                    styles.description,
-                    { color: theme.onSurfaceVariant },
-                  ]}
-                >
-                  {getString('filesFolders.subtitle')}
-                </Text>
-              </View>
-            </View>
-            <View style={styles.latestButton}>
-              <Text style={[styles.latestText, { color: theme.primary }]}>
-                {getString('browse')}
-              </Text>
-            </View>
-          </Pressable>
-        ),
-      [
-        isSearching,
-        navigation,
-        theme.onSecondaryContainer,
-        theme.onSurface,
-        theme.onSurfaceVariant,
-        theme.primary,
-        theme.rippleColor,
-        theme.secondaryContainer,
-      ],
-    );
-
     return (
       <LegendList
         data={entries}
         estimatedItemSize={64}
         getItemType={item => item.type}
         keyExtractor={item => item.key}
-        ListHeaderComponent={listHeaderComponent}
         ListEmptyComponent={
           <EmptyView
             description={getString('browseScreen.noSearchResults')}

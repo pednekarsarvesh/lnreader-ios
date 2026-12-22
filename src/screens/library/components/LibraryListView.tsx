@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo } from 'react';
-import { RefreshControl, StyleSheet, View } from 'react-native';
+import { Platform, RefreshControl, StyleSheet, View } from 'react-native';
 
 import { EmptyView } from '@components/index';
 import NovelList, { NovelListRenderItem } from '@components/NovelList';
@@ -23,13 +23,19 @@ interface Props {
   historyByNovelId: Map<number, History>;
   showContinueReadingButton: boolean;
   navigation: LibraryScreenProps['navigation'];
-  pickAndImport: () => void;
+  pickAndImport: (categoryId?: number) => void;
+  linkEpubFolder?: (categoryId?: number) => void;
+  syncEpubFolders?: () => void;
+  hasLinkedFolders?: boolean;
 }
 
 export const LibraryView: React.FC<Props> = ({
   categoryId,
   categoryName,
   pickAndImport,
+  linkEpubFolder,
+  syncEpubFolders,
+  hasLinkedFolders = false,
   navigation,
   novels,
   historyByNovelId,
@@ -104,44 +110,64 @@ export const LibraryView: React.FC<Props> = ({
   );
 
   const onRefresh = useCallback(() => {
+    if (isLocalCategory) {
+      syncEpubFolders?.();
+      return;
+    }
     backgroundTasks.enqueue({
       name: 'UPDATE_LIBRARY',
       data: { categoryId, categoryName },
     });
-  }, [categoryId, categoryName]);
+  }, [isLocalCategory, syncEpubFolders, categoryId, categoryName]);
 
-  const listEmptyComponent = useMemo(
-    () => (
+  const listEmptyComponent = useMemo(() => {
+    const actions = [
+      !isLocalCategory
+        ? {
+            iconName: 'compass-outline',
+            title: getString('browse'),
+            onPress: () => navigation.navigate('Browse'),
+          }
+        : {
+            iconName: 'book-arrow-up-outline',
+            title: getString('advancedSettingsScreen.importEpub'),
+            onPress: () => pickAndImport(categoryId),
+          },
+    ];
+
+    if (Platform.OS === 'ios' && linkEpubFolder) {
+      actions.push({
+        iconName: 'folder-open-outline',
+        title: getString('libraryScreen.extraMenu.linkEpubFolder'),
+        onPress: () => linkEpubFolder(categoryId),
+      });
+    }
+
+    return (
       <EmptyView
         theme={theme}
         icon="Σ(ಠ_ಠ)"
         description={getString('libraryScreen.emptyCategory')}
-        actions={[
-          !isLocalCategory
-            ? {
-                iconName: 'compass-outline',
-                title: getString('browse'),
-                onPress: () => navigation.navigate('Browse'),
-              }
-            : {
-                iconName: 'book-arrow-up-outline',
-                title: getString('advancedSettingsScreen.importEpub'),
-                onPress: pickAndImport,
-              },
-          {
-            iconName: 'folder-open-outline',
-            title: getString('filesFolders.title'),
-            onPress: () => navigation.navigate('FilesFolders'),
-          },
-        ]}
+        actions={actions}
       />
-    ),
-    [theme, isLocalCategory, navigation, pickAndImport],
-  );
+    );
+  }, [
+    theme,
+    isLocalCategory,
+    navigation,
+    pickAndImport,
+    linkEpubFolder,
+    categoryId,
+  ]);
 
   const refreshControl = useMemo(
     () =>
-      isLocalCategory ? undefined : (
+      isLocalCategory &&
+      !(
+        Platform.OS === 'ios' &&
+        hasLinkedFolders &&
+        syncEpubFolders
+      ) ? undefined : (
         <RefreshControl
           refreshing={false}
           onRefresh={onRefresh}
@@ -150,7 +176,14 @@ export const LibraryView: React.FC<Props> = ({
           progressBackgroundColor={theme.primary}
         />
       ),
-    [isLocalCategory, onRefresh, theme.onPrimary, theme.primary],
+    [
+      isLocalCategory,
+      hasLinkedFolders,
+      syncEpubFolders,
+      onRefresh,
+      theme.onPrimary,
+      theme.primary,
+    ],
   );
 
   return (

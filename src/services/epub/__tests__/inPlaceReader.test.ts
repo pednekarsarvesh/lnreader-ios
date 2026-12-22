@@ -1,10 +1,14 @@
 import { Platform } from 'react-native';
 import NativeFile from '@modules/native-file';
 import NativeZipArchive from '@modules/native-zip-archive';
+import { getMMKVObject, setMMKVObject } from '@utils/mmkv/mmkv';
 import {
+  buildInPlaceNovelPath,
   canonicalizeEpubUriForDedup,
+  LINKED_EPUB_FOLDERS_KEY,
   loadInPlaceEpubChapter,
   openAndParseInPlaceEpub,
+  pickAndLinkEpubFolder,
   resolveInPlaceEpubPath,
 } from '../inPlaceReader';
 
@@ -21,6 +25,7 @@ jest.mock('@modules/native-file', () => ({
     writeFile: jest.fn(),
     readDir: jest.fn(),
     unlink: jest.fn(),
+    pickDirectory: jest.fn(),
     fileSize: jest.fn(),
   },
 }));
@@ -43,6 +48,8 @@ jest.mock('@utils/mmkv/mmkv', () => ({
 
 const mockedFile = jest.mocked(NativeFile);
 const mockedZip = jest.mocked(NativeZipArchive);
+const mockedGetMMKVObject = jest.mocked(getMMKVObject);
+const mockedSetMMKVObject = jest.mocked(setMMKVObject);
 
 describe('inPlaceReader', () => {
   beforeEach(() => {
@@ -227,5 +234,50 @@ describe('inPlaceReader', () => {
       expect.stringMatching(/14aa7970$/),
     );
     expect(mockedZip.closeArchive).toHaveBeenCalledWith(42);
+  });
+
+  test('buildInPlaceNovelPath canonicalizes file URIs and preserves in-place/content schemes', () => {
+    expect(
+      buildInPlaceNovelPath(
+        'file:///private/var/mobile/Documents/EPUBs/My%20Book.epub',
+      ),
+    ).toBe('/var/mobile/Documents/EPUBs/My Book.epub');
+    expect(buildInPlaceNovelPath('in-place://foo/bar')).toBe(
+      'in-place://foo/bar',
+    );
+    expect(buildInPlaceNovelPath('content://com.android/book.epub')).toBe(
+      'content://com.android/book.epub',
+    );
+  });
+
+  test('pickAndLinkEpubFolder stores and updates targetCategoryId on folder records', async () => {
+    mockedGetMMKVObject.mockReturnValue([]);
+    mockedFile.pickDirectory.mockResolvedValueOnce({
+      uri: 'file:///var/mobile/Documents/MyBooks',
+      name: 'MyBooks',
+    });
+
+    const created = await pickAndLinkEpubFolder(12);
+    expect(created).toMatchObject({
+      name: 'MyBooks',
+      uri: 'file:///var/mobile/Documents/MyBooks',
+      targetCategoryId: 12,
+    });
+    expect(mockedSetMMKVObject).toHaveBeenCalledWith(LINKED_EPUB_FOLDERS_KEY, [
+      expect.objectContaining({ targetCategoryId: 12 }),
+    ]);
+
+    mockedGetMMKVObject.mockReturnValue([created]);
+    mockedFile.pickDirectory.mockResolvedValueOnce({
+      uri: 'file:///private/var/mobile/Documents/MyBooks',
+      name: 'MyBooks',
+    });
+
+    const updated = await pickAndLinkEpubFolder(24);
+    expect(updated?.targetCategoryId).toBe(24);
+    expect(mockedSetMMKVObject).toHaveBeenLastCalledWith(
+      LINKED_EPUB_FOLDERS_KEY,
+      [expect.objectContaining({ id: created?.id, targetCategoryId: 24 })],
+    );
   });
 });

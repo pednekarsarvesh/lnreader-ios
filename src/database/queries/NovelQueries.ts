@@ -53,6 +53,19 @@ const LOCAL_PLUGIN_ID = 'local';
 const isLocalPlugin = (pluginId: string): boolean =>
   pluginId === LOCAL_PLUGIN_ID || pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID;
 
+const shouldForceLocalCategory = (
+  pluginId: string,
+  categoryIds?: number[],
+): boolean => {
+  if (pluginId === LOCAL_PLUGIN_ID) {
+    return true;
+  }
+  if (pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
+    return !categoryIds?.length;
+  }
+  return false;
+};
+
 const toSafeFileUri = (path: string): string =>
   path.startsWith('file://')
     ? path
@@ -65,6 +78,14 @@ const decodeFileUriPath = (uri: string): string => {
   } catch {
     return raw;
   }
+};
+
+const canonicalizeInPlacePath = (uri: string): string => {
+  const withoutScheme = uri
+    .replace(/^in-place:\/\//i, '')
+    .replace(/^file:\/\//i, '');
+  const decoded = decodeFileUriPath(withoutScheme);
+  return decoded.replace(/^\/private\/var\//, '/var/').replace(/\/+$/, '');
 };
 
 const normalizeLocalNovel = <
@@ -295,7 +316,7 @@ export const switchNovelToLibraryQuery = async (
             .run();
         }
 
-        if (isLocal) {
+        if (shouldForceLocalCategory(novel.pluginId, categoryIds)) {
           await tx
             .insert(novelCategorySchema)
             .values({
@@ -342,7 +363,7 @@ export const switchNovelToLibraryQuery = async (
             .run();
         }
 
-        if (isLocal) {
+        if (shouldForceLocalCategory(pluginId, categoryIds)) {
           await tx
             .insert(novelCategorySchema)
             .values({
@@ -459,6 +480,102 @@ export const restoreLibrary = async (novel: NovelInfo) => {
   if (novelId && sourceNovel.chapters) {
     await insertChapters(novelId, sourceNovel.chapters);
   }
+};
+
+export const getInPlaceNovelCanonicalPaths = async (): Promise<Set<string>> => {
+  const rows = await dbManager
+    .select({ path: novelSchema.path })
+    .from(novelSchema)
+    .where(
+      and(
+        eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID),
+        eq(novelSchema.inLibrary, true),
+      ),
+    )
+    .all();
+
+  const paths = new Set<string>();
+  for (const row of rows) {
+    paths.add(row.path);
+    paths.add(canonicalizeInPlacePath(row.path));
+  }
+  return paths;
+};
+
+export const addInPlaceNovelToLibrary = async (
+  novel: SourceNovel,
+  categoryId?: number,
+): Promise<{ id: number; alreadyExists: boolean }> => {
+  const targetCanonical = canonicalizeInPlacePath(novel.path);
+  const targetCategoryIds = categoryId !== undefined ? [categoryId] : undefined;
+
+  const existingRows = await dbManager
+    .select()
+    .from(novelSchema)
+    .where(eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID))
+    .all();
+
+  const existing = existingRows.find(
+    row =>
+      row.path === novel.path ||
+      canonicalizeInPlacePath(row.path) === targetCanonical,
+  );
+
+  if (existing) {
+    if (existing.inLibrary) {
+      return { id: existing.id, alreadyExists: true };
+    }
+
+    await dbManager.write(async tx => {
+      await tx
+        .update(novelSchema)
+        .set({ inLibrary: true, isLocal: true })
+        .where(eq(novelSchema.id, existing.id))
+        .run();
+
+      const categories = await getCategoriesForNewNovel(tx, targetCategoryIds);
+      for (const category of categories) {
+        await tx
+          .insert(novelCategorySchema)
+          .values({ novelId: existing.id, categoryId: category.id })
+          .onConflictDoNothing()
+          .run();
+      }
+    });
+
+    return { id: existing.id, alreadyExists: false };
+  }
+
+  const novelId = await insertNovelAndChapters(
+    LOCAL_FOLDER_EPUB_PLUGIN_ID,
+    novel,
+  );
+  if (!novelId) {
+    const raced = getNovelByPath(novel.path, LOCAL_FOLDER_EPUB_PLUGIN_ID);
+    if (raced) {
+      return { id: raced.id, alreadyExists: true };
+    }
+    throw new Error(`Failed to add in-place EPUB to library: ${novel.path}`);
+  }
+
+  await dbManager.write(async tx => {
+    await tx
+      .update(novelSchema)
+      .set({ inLibrary: true, isLocal: true })
+      .where(eq(novelSchema.id, novelId))
+      .run();
+
+    const categories = await getCategoriesForNewNovel(tx, targetCategoryIds);
+    for (const category of categories) {
+      await tx
+        .insert(novelCategorySchema)
+        .values({ novelId, categoryId: category.id })
+        .onConflictDoNothing()
+        .run();
+    }
+  });
+
+  return { id: novelId, alreadyExists: false };
 };
 
 export const refreshInPlaceEpubNovel = async (

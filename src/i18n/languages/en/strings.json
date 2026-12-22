@@ -564,8 +564,12 @@
     "empty": "Your library is empty. Add series to your library from Browse.",
     "emptyCategory": "This category is empty.",
     "extraMenu": {
+      "epubLinkFailed": "Failed to link EPUB: %{error}",
+      "epubLinkedResult": "Added %{added} EPUB(s) (%{skipped} skipped, %{failed} failed)",
       "importEpub": "Import EPUB",
+      "linkEpubFolder": "Link EPUB Folder",
       "openRandom": "Open Random Entry",
+      "syncEpubFolders": "Sync EPUB Folders",
       "updateCategory": "Update Category",
       "updateLibrary": "Update Library"
     },
@@ -1037,18 +1041,5 @@
     "unlock": "Unlock",
     "unlockPrompt": "Unlock LNReader",
     "disabledNoDeviceLock": "App lock was turned off because your device no longer has a screen lock"
-  },
-  "filesFolders": {
-    "title": "Files Folders",
-    "subtitle": "Read EPUBs in-place without copying",
-    "inPlaceBanner": "EPUBs open directly from your Files app folder — zero copies stored in app.",
-    "addFolder": "Link Folder",
-    "addFiles": "Open EPUB Files",
-    "linkedFilesChip": "Selected Files",
-    "iosAppFilesChip": "On My iPhone → LNReader",
-    "searchPlaceholder": "Search EPUB files in linked folders...",
-    "emptyNoFolder": "Link a folder from your Files app to browse and read EPUBs directly without copying them into LNReader.",
-    "emptyIosGuide": "Put your .epub files or folders inside Files app → On My iPhone → LNReader → EPUBs and tap Refresh, or link a folder below.",
-    "emptyNoEpubs": "No .epub files found in the selected folder."
   }
 }

@@ -31,7 +31,6 @@ export type RootStackParamList = {
     isNovel?: boolean;
   };
   Upcoming: undefined;
-  FilesFolders: undefined;
 };
 
 export type BottomNavigatorParamList = {
@@ -169,10 +168,6 @@ export type WebviewScreenProps = NativeStackScreenProps<
 export type UpcomingScreenProps = NativeStackScreenProps<
   RootStackParamList,
   'Upcoming'
->;
-export type FilesFoldersScreenProps = NativeStackScreenProps<
-  RootStackParamList,
-  'FilesFolders'
 >;
 export type SettingsScreenProps = CompositeScreenProps<
   NativeStackScreenProps<SettingsStackParamList, 'Settings'>,

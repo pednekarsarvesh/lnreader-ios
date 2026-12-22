@@ -32,7 +32,6 @@ import BrowseSettings from '../screens/browse/settings/BrowseSettings';
 import PluginDetailsScreen from '../screens/browse/PluginDetailsScreen';
 import WebviewScreen from '@screens/WebviewScreen/WebviewScreen';
 import UpcomingScreen from '@screens/upcoming/UpcomingScreen';
-import FilesFoldersScreen from '@screens/local/FilesFoldersScreen';
 import { RootStackParamList } from './types';
 import { useMMKVBoolean } from 'react-native-mmkv';
 import OnboardingScreen from '@screens/onboarding/OnboardingScreen';
@@ -166,7 +165,6 @@ const MainNavigator = () => {
             <Stack.Screen name="MigrateNovel" component={MigrateNovel} />
             <Stack.Screen name="WebviewScreen" component={WebviewScreen} />
             <Stack.Screen name="Upcoming" component={UpcomingScreen} />
-            <Stack.Screen name="FilesFolders" component={FilesFoldersScreen} />
           </Stack.Navigator>
         </UpdateContextProvider>
       </LibraryContextProvider>

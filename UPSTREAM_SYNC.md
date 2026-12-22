@@ -91,17 +91,20 @@ git merge --no-ff upstream/master
 ### Step 3: Tiered Conflict Resolution Playbook
 
 #### Tier 1 — Isolated iOS / EPUB / CI Files (Keep Ours)
+
 If upstream touches or stubs these, keep our iOS implementation (`git checkout --ours <path>`) unless upstream added genuine iOS support we want to adopt:
+
 - `.github/workflows/build-ios.yml`, `IOS_BUILD.md`, `.gitattributes`, `UPSTREAM_SYNC.md`, `scripts/verify-ios-port.cjs`
 - `plugins/withIosCustomizations.js`
 - `modules/*/ios/*` (`NativeFileModule.swift`, `NativeZipArchiveModule.swift`, `NativeZipArchive.podspec`, `NativeBackgroundTasksModule.swift`, `NativeBackgroundTasks.podspec`, `NativeShareReceiverModule.swift`, `NativeShareReceiver.podspec`, `ShareReceiverAppDelegateSubscriber.swift`, `NativeVolumeButtonListenerModule.swift`)
 - `modules/nitro-chapter-list/src/iosStores.ts`
 - `src/**/*.ios.tsx` (`Checkbox`, `GroupedChapterList`, `List`, `ListSlot`, `NativeChapterList`, `RadioButton`, `Slider`, `Switch`, `SwitchItem`, `SkeletonLines`)
 - `src/components/ToastHost.tsx`, `src/utils/toastBridge.ts`, `src/utils/readerAssets.ts`
-- `src/screens/local/FilesFoldersScreen.tsx`, `src/plugins/inPlaceEpubPlugin.ts`, `src/services/epub/inPlaceEpubParser.ts`, `src/services/epub/inPlaceReader.ts`, and their `__tests__`
+- `src/plugins/inPlaceEpubPlugin.ts`, `src/services/epub/inPlaceEpubParser.ts`, `src/services/epub/inPlaceReader.ts`, `src/services/epub/inPlaceLibrarySync.ts`, and their `__tests__`
 
 #### Tier 2 — Auto-Generated & Build/Config Files
-- **`src/i18n/types/index.ts`**: **NEVER hand-merge.** Resolve `src/i18n/languages/en/strings.json` first (keeping the `filesFolders` block), then regenerate:
+
+- **`src/i18n/types/index.ts`**: **NEVER hand-merge.** Resolve `src/i18n/languages/en/strings.json` first (keeping the `libraryScreen.extraMenu` in-place EPUB keys: `linkEpubFolder`, `syncEpubFolders`, `epubLinkedResult`, `epubLinkFailed`), then regenerate:
   ```powershell
   pnpm run generate:string-types
   ```
@@ -113,11 +116,12 @@ If upstream touches or stubs these, keep our iOS implementation (`git checkout -
 - **`README.md`, `LICENSE`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`**: Currently emptied on `main` relative to upstream. Prefer restoring upstream's versions (keeping a short iOS fork link to `IOS_BUILD.md`) so future doc updates merge cleanly.
 
 #### Tier 3 — Shared Cross-Platform Files (Careful 3-Way Merge)
+
 Preserve these iOS & EPUB hooks when resolving upstream changes:
-- **App / Navigation / Sources**:
+
+- **App / Library**:
   - `App.tsx`: keep `<ToastHost />`
-  - `src/navigators/Main.tsx` & `src/navigators/types/index.ts`: keep `FilesFolders` screen route
-  - `src/screens/browse/components/SourcesTab.tsx`, `src/screens/library/components/LibraryListView.tsx`, `src/screens/more/MoreScreen.tsx`: keep `FilesFolders` entry points
+  - `src/screens/library/LibraryScreen.tsx` & `src/screens/library/components/LibraryListView.tsx`: shared merge point — keep iOS in-place EPUB integration (`linkInPlaceEpubFilesToLibrary`, `linkInPlaceEpubFolderToLibrary`, `syncLinkedEpubFoldersToLibrary`, `hasLinkedEpubFolders`) while keeping Android `pickAndImport` untouched
 - **Reader / WebView / Assets**:
   - `src/screens/reader/components/WebViewReader.tsx`, `src/screens/settings/SettingsCustomCodeScreen/Components/SettingsWebView.tsx`, `src/screens/settings/SettingsReaderScreen/components/SettingsReaderWebView.tsx`: preserve `readerAssets` helpers, iOS safe-area `--StatusBar-currentHeight`, `iosShellFile` + `allowingReadAccessToURL` + `allowFileAccessFromFileURLs`, guarded `JSON.parse`, and cached in-place image saving (`getCacheRoot()`)
   - `src/screens/reader/utils/readerShell.ts`: keep `LOCAL_FOLDER_EPUB_PLUGIN_ID` `baseUrl: undefined`
@@ -126,7 +130,7 @@ Preserve these iOS & EPUB hooks when resolving upstream changes:
   - `assets/reader/js/core.js`: keep `assetsUriPrefix` / `fontUrlMap` / `settings.fontUrl` font loading and **LF** line endings
 - **In-Place EPUB & Local DB**:
   - `src/plugins/constants.ts` & `src/plugins/pluginManager.ts`: keep `LOCAL_FOLDER_EPUB_PLUGIN_ID` & `inPlaceEpubPlugin`
-  - `src/database/queries/NovelQueries.ts`, `src/database/queries/LibraryQueries.ts`, `src/services/updates/LibraryUpdateQueries.ts`, `src/services/updates/index.ts`, `src/screens/novel/NovelScreen.tsx`, `src/screens/novel/hooks/useNovelRefresh.ts`, `src/services/backup/restoreResult.ts`: keep `isLocal` handling, `file://` cover copy, and update/backup exclusions for `LOCAL_FOLDER_EPUB_PLUGIN_ID`
+  - `src/database/queries/NovelQueries.ts`, `src/database/queries/LibraryQueries.ts`, `src/services/updates/LibraryUpdateQueries.ts`, `src/services/updates/index.ts`, `src/screens/novel/NovelScreen.tsx`, `src/screens/novel/hooks/useNovelRefresh.ts`, `src/services/backup/restoreResult.ts`: keep `isLocal` handling, `file://` cover copy, `addInPlaceNovelToLibrary` / explicit category linkage, and update/backup exclusions for `LOCAL_FOLDER_EPUB_PLUGIN_ID`
 - **Cross-Platform Guards & Native Bridges**:
   - `src/utils/showToast.ts`, `src/utils/saveImage.ts`, `src/hooks/common/useFullscreenMode.ts`, `src/theme/utils/setBarColor.ts`, `src/components/AppUpdateChecker/useAppUpdateChecker.ts`, `src/components/AppLock/AppLockGate.tsx`, `src/screens/novel/components/Tracker/TrackSheet.tsx`, `src/screens/settings/SettingsBackupScreen/Components/GoogleDriveModal.tsx`
   - `src/services/backgroundTasks/BackgroundTaskQueue.ts` & `modules/native-background-tasks/src/NativeBackgroundTasksModule.ts`

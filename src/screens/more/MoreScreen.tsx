@@ -93,13 +93,6 @@ const MoreScreen = ({ navigation }: MoreStackScreenProps) => {
             theme={theme}
           />
           <List.Item
-            title={getString('filesFolders.title')}
-            description={getString('filesFolders.subtitle')}
-            icon="folder-open-outline"
-            onPress={() => navigation.navigate('FilesFolders')}
-            theme={theme}
-          />
-          <List.Item
             title={getString('common.categories')}
             icon="label-outline"
             onPress={() =>

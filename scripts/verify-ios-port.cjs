@@ -282,8 +282,16 @@ function checkIosAndEpubWiring() {
   }
 
   assertIncludes('App.tsx', ['ToastHost']);
-  assertIncludes('src/navigators/Main.tsx', ['FilesFolders']);
-  assertIncludes('src/navigators/types/index.ts', ['FilesFolders']);
+  assertIncludes('src/services/epub/inPlaceLibrarySync.ts', [
+    'linkInPlaceEpubFilesToLibrary',
+    'linkInPlaceEpubFolderToLibrary',
+    'syncLinkedEpubFoldersToLibrary',
+    'hasLinkedEpubFolders',
+  ]);
+  assertIncludes('src/screens/library/LibraryScreen.tsx', [
+    'linkInPlaceEpubFilesToLibrary',
+    'linkInPlaceEpubFolderToLibrary',
+  ]);
   assertIncludes('src/plugins/constants.ts', ['LOCAL_FOLDER_EPUB_PLUGIN_ID']);
   assertIncludes('src/plugins/pluginManager.ts', [
     'LOCAL_FOLDER_EPUB_PLUGIN_ID',
@@ -295,7 +303,26 @@ function checkIosAndEpubWiring() {
   assertIncludes('src/database/queries/NovelQueries.ts', [
     "startsWith('file://')",
     'NativeFile.copyFile',
+    'addInPlaceNovelToLibrary',
+    'LOCAL_FOLDER_EPUB_PLUGIN_ID',
   ]);
+  if (
+    fs.existsSync(path.join(ROOT, 'src/screens/local/FilesFoldersScreen.tsx'))
+  ) {
+    fail(
+      'Obsolete src/screens/local/FilesFoldersScreen.tsx should remain deleted; in-place EPUBs live in LibraryScreen.',
+    );
+  }
+  const srcFilesForDeadRefs = walkFiles(
+    'src',
+    rel => /\.[jt]sx?$/.test(rel) && !isTestOrMock(rel),
+  );
+  for (const rel of srcFilesForDeadRefs) {
+    const content = readText(rel);
+    if (/\bFilesFoldersScreen\b/.test(content)) {
+      fail(`Dead FilesFoldersScreen reference found in ${rel}.`);
+    }
+  }
   assertIncludes('src/screens/reader/utils/readerShell.ts', [
     'LOCAL_FOLDER_EPUB_PLUGIN_ID',
   ]);

@@ -64,6 +64,7 @@ export interface LinkedEpubFolder {
   name: string;
   uri: string;
   addedAt: number;
+  targetCategoryId?: number;
 }
 
 export interface FolderEpubEntry {
@@ -109,6 +110,17 @@ export const canonicalizeEpubUriForDedup = (uri: string): string => {
   const withoutScheme = uri.replace(/^file:\/\//i, '');
   const decoded = safeDecodeUriComponent(withoutScheme);
   return decoded.replace(/^\/private\/var\//, '/var/').replace(/\/+$/, '');
+};
+
+export const buildInPlaceNovelPath = (uri: string): string => {
+  const trimmed = uri.trim();
+  if (!trimmed) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('in-place://') || trimmed.startsWith('content://')) {
+    return trimmed;
+  }
+  return canonicalizeEpubUriForDedup(trimmed);
 };
 
 export const resolveInPlaceEpubPath = async (
@@ -196,34 +208,57 @@ const readArchiveTextIfExists = async (
 export const getLinkedEpubFolders = (): LinkedEpubFolder[] =>
   getMMKVObject<LinkedEpubFolder[]>(LINKED_EPUB_FOLDERS_KEY) ?? [];
 
-export const addLinkedEpubFolder =
-  async (): Promise<LinkedEpubFolder | null> => {
-    try {
-      const selected = await NativeFile.pickDirectory();
-      const folders = getLinkedEpubFolders();
-      const existing = folders.find(folder => folder.uri === selected.uri);
-      if (existing) {
-        return existing;
+export const listLinkedEpubFolders = getLinkedEpubFolders;
+
+export const addLinkedEpubFolder = async (
+  targetCategoryId?: number,
+): Promise<LinkedEpubFolder | null> => {
+  try {
+    const selected = await NativeFile.pickDirectory();
+    const folders = getLinkedEpubFolders();
+    const selectedCanonical = canonicalizeEpubUriForDedup(selected.uri);
+    const existingIndex = folders.findIndex(
+      folder => canonicalizeEpubUriForDedup(folder.uri) === selectedCanonical,
+    );
+    if (existingIndex !== -1) {
+      const existing = folders[existingIndex];
+      if (
+        targetCategoryId !== undefined &&
+        existing.targetCategoryId !== targetCategoryId
+      ) {
+        const updated: LinkedEpubFolder = {
+          ...existing,
+          targetCategoryId,
+        };
+        const nextFolders = [...folders];
+        nextFolders[existingIndex] = updated;
+        setMMKVObject(LINKED_EPUB_FOLDERS_KEY, nextFolders);
+        return updated;
       }
-      const nextFolder: LinkedEpubFolder = {
-        id: fnv1aHash(selected.uri),
-        name: selected.name || 'Selected folder',
-        uri: selected.uri,
-        addedAt: Date.now(),
-      };
-      setMMKVObject(LINKED_EPUB_FOLDERS_KEY, [nextFolder, ...folders]);
-      return nextFolder;
-    } catch (error) {
-      const code =
-        error && typeof error === 'object' && 'code' in error
-          ? String((error as { code?: unknown }).code)
-          : '';
-      if (code === 'ECANCELLED') {
-        return null;
-      }
-      throw error;
+      return existing;
     }
-  };
+    const nextFolder: LinkedEpubFolder = {
+      id: fnv1aHash(selected.uri),
+      name: selected.name || 'Selected folder',
+      uri: selected.uri,
+      addedAt: Date.now(),
+      ...(targetCategoryId !== undefined ? { targetCategoryId } : {}),
+    };
+    setMMKVObject(LINKED_EPUB_FOLDERS_KEY, [nextFolder, ...folders]);
+    return nextFolder;
+  } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (code === 'ECANCELLED') {
+      return null;
+    }
+    throw error;
+  }
+};
+
+export const pickAndLinkEpubFolder = addLinkedEpubFolder;
 
 export const removeLinkedEpubFolder = (
   folderId: string,
@@ -280,16 +315,29 @@ export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
     }
 
     const existing = getLinkedEpubFiles();
-    const existingUris = new Set(existing.map(file => file.uri));
+    const existingByCanonical = new Map(
+      existing.map(file => [canonicalizeEpubUriForDedup(file.uri), file]),
+    );
     const added: LinkedEpubFile[] = [];
+    const selected: LinkedEpubFile[] = [];
+    const seenInPick = new Set<string>();
 
     for (const file of epubFiles) {
       const targetUri = file.uri || file.path;
-      if (!targetUri || existingUris.has(targetUri)) {
+      if (!targetUri) {
         continue;
       }
-      existingUris.add(targetUri);
-      added.push({
+      const canonical = canonicalizeEpubUriForDedup(targetUri);
+      if (seenInPick.has(canonical)) {
+        continue;
+      }
+      seenInPick.add(canonical);
+      const alreadyLinked = existingByCanonical.get(canonical);
+      if (alreadyLinked) {
+        selected.push(alreadyLinked);
+        continue;
+      }
+      const nextFile: LinkedEpubFile = {
         id: `${LINKED_FILES_GROUP_ID}:${fnv1aHash(targetUri)}`,
         name: stripEpubExtension(file.name),
         fileName: file.name,
@@ -298,13 +346,16 @@ export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
         size: file.size || 0,
         modifiedAt: file.modifiedAt || Date.now(),
         addedAt: Date.now(),
-      });
+      };
+      existingByCanonical.set(canonical, nextFile);
+      added.push(nextFile);
+      selected.push(nextFile);
     }
 
     if (added.length > 0) {
       setMMKVObject(LINKED_EPUB_FILES_KEY, [...added, ...existing]);
     }
-    return added;
+    return selected;
   } catch (error) {
     const code =
       error && typeof error === 'object' && 'code' in error
@@ -316,6 +367,8 @@ export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
     throw error;
   }
 };
+
+export const pickAndLinkEpubFiles = addLinkedEpubFiles;
 
 export const clearLinkedEpubFiles = (): LinkedEpubFile[] => {
   setMMKVObject(LINKED_EPUB_FILES_KEY, []);

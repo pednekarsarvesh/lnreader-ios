@@ -490,8 +490,12 @@ export interface StringMap {
   'libraryScreen.bottomSheet.sortOrders.unread': 'string';
   'libraryScreen.empty': 'string';
   'libraryScreen.emptyCategory': 'string';
+  'libraryScreen.extraMenu.epubLinkFailed': 'string';
+  'libraryScreen.extraMenu.epubLinkedResult': 'string';
   'libraryScreen.extraMenu.importEpub': 'string';
+  'libraryScreen.extraMenu.linkEpubFolder': 'string';
   'libraryScreen.extraMenu.openRandom': 'string';
+  'libraryScreen.extraMenu.syncEpubFolders': 'string';
   'libraryScreen.extraMenu.updateCategory': 'string';
   'libraryScreen.extraMenu.updateLibrary': 'string';
   'libraryScreen.searchbar': 'string';
@@ -878,15 +882,4 @@ export interface StringMap {
   'appLock.unlock': 'string';
   'appLock.unlockPrompt': 'string';
   'appLock.disabledNoDeviceLock': 'string';
-  'filesFolders.title': 'string';
-  'filesFolders.subtitle': 'string';
-  'filesFolders.inPlaceBanner': 'string';
-  'filesFolders.addFolder': 'string';
-  'filesFolders.addFiles': 'string';
-  'filesFolders.linkedFilesChip': 'string';
-  'filesFolders.iosAppFilesChip': 'string';
-  'filesFolders.searchPlaceholder': 'string';
-  'filesFolders.emptyNoFolder': 'string';
-  'filesFolders.emptyIosGuide': 'string';
-  'filesFolders.emptyNoEpubs': 'string';
 }
