@@ -5,13 +5,42 @@ import UniformTypeIdentifiers
 
 private enum SecurityScopedBookmarkStore {
   static let defaultsKey = "lnreader.securityScopedBookmarks"
-
-  private static func canonicalPath(for url: URL) -> String {
-    url.resolvingSymlinksInPath().standardizedFileURL.path
-  }
+  private static let lock = NSLock()
 
   private static func normalizedKey(_ key: String) -> String {
     key.hasSuffix("/") && key.count > 1 ? String(key.dropLast()) : key
+  }
+
+  private static func loadBookmarks() -> [String: Data] {
+    lock.lock()
+    defer { lock.unlock() }
+    return UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+  }
+
+  private static func setBookmark(_ data: Data, forKey key: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    var dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+    dict[key] = data
+    UserDefaults.standard.set(dict, forKey: defaultsKey)
+  }
+
+  private static func findMatch(in dict: [String: Data], for target: String) -> (key: String, data: Data)? {
+    var matchedKey: String?
+    var matchedData: Data?
+    for (key, data) in dict {
+      let normKey = normalizedKey(key)
+      if target == normKey || target.hasPrefix(normKey + "/") {
+        if matchedKey == nil || normKey.count > normalizedKey(matchedKey!).count {
+          matchedKey = key
+          matchedData = data
+        }
+      }
+    }
+    if let matchedKey, let matchedData {
+      return (matchedKey, matchedData)
+    }
+    return nil
   }
 
   static func save(url: URL) {
@@ -33,34 +62,24 @@ private enum SecurityScopedBookmarkStore {
     guard let data else {
       return
     }
-    let key = canonicalPath(for: url)
-    objc_sync_enter(UserDefaults.standard)
-    var dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
-    dict[key] = data
-    UserDefaults.standard.set(dict, forKey: defaultsKey)
-    objc_sync_exit(UserDefaults.standard)
+    let key = url.standardizedFileURL.path
+    setBookmark(data, forKey: key)
   }
 
   static func withAccess<T>(to url: URL, _ work: (URL) throws -> T) throws -> T {
-    let canonicalTarget = canonicalPath(for: url)
     let rawTarget = url.standardizedFileURL.path
-    var matchedKey: String?
-    var matchedData: Data?
-
-    objc_sync_enter(UserDefaults.standard)
-    let dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
-    for (key, data) in dict {
-      let normKey = normalizedKey(key)
-      let matchesCanonical = canonicalTarget == normKey || canonicalTarget.hasPrefix(normKey + "/")
-      let matchesRaw = rawTarget == normKey || rawTarget.hasPrefix(normKey + "/")
-      if matchesCanonical || matchesRaw {
-        if matchedKey == nil || normKey.count > normalizedKey(matchedKey!).count {
-          matchedKey = key
-          matchedData = data
-        }
+    let dict = loadBookmarks()
+    var matchedTarget = rawTarget
+    var match = findMatch(in: dict, for: rawTarget)
+    if match == nil && !dict.isEmpty {
+      let canonicalTarget = url.resolvingSymlinksInPath().standardizedFileURL.path
+      if canonicalTarget != rawTarget {
+        matchedTarget = canonicalTarget
+        match = findMatch(in: dict, for: canonicalTarget)
       }
     }
-    objc_sync_exit(UserDefaults.standard)
+    let matchedKey = match?.key
+    let matchedData = match?.data
 
     var bookmarkedURL: URL?
     if let data = matchedData {
@@ -82,12 +101,7 @@ private enum SecurityScopedBookmarkStore {
              includingResourceValuesForKeys: nil,
              relativeTo: nil
            )) {
-          objc_sync_enter(UserDefaults.standard)
-          var updated = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
-          updated[key] = refreshed
-          updated[canonicalPath(for: resolved)] = refreshed
-          UserDefaults.standard.set(updated, forKey: defaultsKey)
-          objc_sync_exit(UserDefaults.standard)
+          setBookmark(refreshed, forKey: key)
         }
       }
     }
@@ -107,7 +121,7 @@ private enum SecurityScopedBookmarkStore {
     if let bookmarkedURL,
        let matchedKey {
       let normKey = normalizedKey(matchedKey)
-      if canonicalTarget == normKey || rawTarget == normKey {
+      if matchedTarget == normKey {
         resolvedTarget = bookmarkedURL
       } else {
         resolvedTarget = url
@@ -346,18 +360,25 @@ public class NativeFileModule: Module {
       self.presentPicker(types: types, asCopy: false, allowMultiple: allowMultiple, promise: promise) { urls in
         urls.map { url in
           let meta: (size: Double, modifiedAt: Double) = (try? SecurityScopedBookmarkStore.withAccess(to: url) { accessedURL in
-            let values = try? accessedURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let attrs = try? FileManager.default.attributesOfItem(atPath: accessedURL.path)
-            let size = values?.fileSize.map(Double.init)
-              ?? (attrs?[.size] as? NSNumber)?.doubleValue
-              ?? 0
-            let modDate = values?.contentModificationDate ?? (attrs?[.modificationDate] as? Date)
+            let attrSize = (attrs?[.size] as? NSNumber)?.doubleValue
+            let attrModDate = attrs?[.modificationDate] as? Date
+            let size: Double
+            let modDate: Date?
+            if let attrSize, let attrModDate {
+              size = attrSize
+              modDate = attrModDate
+            } else {
+              let values = try? accessedURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+              size = attrSize ?? values?.fileSize.map(Double.init) ?? 0
+              modDate = attrModDate ?? values?.contentModificationDate
+            }
             let modifiedAt = (modDate?.timeIntervalSince1970 ?? 0) * 1000.0
             return (size, modifiedAt)
           }) ?? (0, 0)
           return [
             "name": url.lastPathComponent,
-            "path": url.resolvingSymlinksInPath().standardizedFileURL.path,
+            "path": url.standardizedFileURL.path,
             "uri": url.absoluteString,
             "relativePath": url.lastPathComponent,
             "size": meta.size,
@@ -651,14 +672,14 @@ public class NativeFileModule: Module {
             }
 
             var results: [[String: Any]] = []
-            let canonicalRoot = accessedRoot.resolvingSymlinksInPath().standardizedFileURL
-            let rootPath = canonicalRoot.path
+            let standardizedRoot = accessedRoot.standardizedFileURL
+            let rootPath = standardizedRoot.path
             let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
             if recursive {
               let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
               guard let enumerator = fm.enumerator(
-                at: canonicalRoot,
+                at: standardizedRoot,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles]
               ) else {
@@ -673,8 +694,8 @@ public class NativeFileModule: Module {
                 if !allowed.isEmpty && !allowed.contains(ext) {
                   continue
                 }
-                let canonicalFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
-                let fullPath = canonicalFile.path
+                let standardizedFile = fileURL.standardizedFileURL
+                let fullPath = standardizedFile.path
                 let relPath = fullPath.hasPrefix(rootPrefix)
                   ? String(fullPath.dropFirst(rootPrefix.count))
                   : fileURL.lastPathComponent
@@ -683,7 +704,7 @@ public class NativeFileModule: Module {
                 results.append([
                   "name": fileURL.lastPathComponent,
                   "path": fullPath,
-                  "uri": canonicalFile.absoluteString,
+                  "uri": standardizedFile.absoluteString,
                   "relativePath": relPath,
                   "size": size,
                   "modifiedAt": modifiedAt
@@ -691,7 +712,7 @@ public class NativeFileModule: Module {
               }
             } else {
               let children = try fm.contentsOfDirectory(
-                at: canonicalRoot,
+                at: standardizedRoot,
                 includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
               )
@@ -704,14 +725,14 @@ public class NativeFileModule: Module {
                 if !allowed.isEmpty && !allowed.contains(ext) {
                   continue
                 }
-                let canonicalFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
-                let fullPath = canonicalFile.path
+                let standardizedFile = fileURL.standardizedFileURL
+                let fullPath = standardizedFile.path
                 let size = Double(values?.fileSize ?? 0)
                 let modifiedAt = (values?.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000.0
                 results.append([
                   "name": fileURL.lastPathComponent,
                   "path": fullPath,
-                  "uri": canonicalFile.absoluteString,
+                  "uri": standardizedFile.absoluteString,
                   "relativePath": fileURL.lastPathComponent,
                   "size": size,
                   "modifiedAt": modifiedAt

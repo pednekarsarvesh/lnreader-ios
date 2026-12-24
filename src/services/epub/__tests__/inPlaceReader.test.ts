@@ -176,6 +176,11 @@ describe('inPlaceReader', () => {
         'file:///var/mobile/Documents/EPUBs/My Book.epub',
       ),
     );
+    expect(
+      canonicalizeEpubUriForDedup(
+        'file://localhost/var/mobile/Documents/EPUBs/My%20Book.epub',
+      ),
+    ).toBe('/var/mobile/Documents/EPUBs/My Book.epub');
   });
 
   test('resolves CSS @import and url() assets without deleting active chapter cache dir', async () => {

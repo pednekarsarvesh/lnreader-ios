@@ -107,7 +107,7 @@ const escapeBasicHtml = (value: string): string =>
   value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 export const canonicalizeEpubUriForDedup = (uri: string): string => {
-  const withoutScheme = uri.replace(/^file:\/\//i, '');
+  const withoutScheme = uri.replace(/^file:\/\/(?:localhost)?/i, '');
   const decoded = safeDecodeUriComponent(withoutScheme);
   return decoded.replace(/^\/private\/var\//, '/var/').replace(/\/+$/, '');
 };
@@ -309,7 +309,11 @@ export const addLinkedEpubFiles = async (): Promise<LinkedEpubFile[]> => {
       }
     }
 
-    const epubFiles = picked.filter(item => /\.epub$/i.test(item.name));
+    const epubFiles = picked.filter(
+      item =>
+        /\.epub$/i.test(item.name) ||
+        /\.epub(?:[?#].*)?$/i.test(item.uri || ''),
+    );
     if (epubFiles.length === 0) {
       return [];
     }
@@ -527,8 +531,13 @@ export const listFolderEpubEntries = async (
           cover,
         });
       }
-    } catch {
+    } catch (error) {
       // Skip folders whose permission expired or became temporarily unavailable
+      // oxlint-disable-next-line no-console
+      console.warn(
+        `[inPlaceReader] Failed to list EPUBs in folder "${folder.name}" (${folder.uri}):`,
+        error,
+      );
     }
   }
 

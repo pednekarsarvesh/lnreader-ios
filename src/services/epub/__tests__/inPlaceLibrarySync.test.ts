@@ -158,6 +158,7 @@ describe('inPlaceLibrarySync', () => {
       skipped: 0,
       failed: 1,
       cancelled: false,
+      firstError: 'Corrupt EPUB',
     });
   });
 
@@ -233,6 +234,7 @@ describe('inPlaceLibrarySync', () => {
 
     const result = await syncLinkedEpubFoldersToLibrary();
 
+    expect(mockedGetPaths).toHaveBeenCalledWith({ includeRemoved: true });
     expect(result).toEqual({ added: 1, skipped: 1, failed: 0 });
     expect(mockedParseEpub).toHaveBeenCalledTimes(1);
     expect(mockedParseEpub).toHaveBeenCalledWith(newEntry.uri);
@@ -240,5 +242,88 @@ describe('inPlaceLibrarySync', () => {
       expect.objectContaining({ name: 'New Book' }),
       9,
     );
+  });
+
+  test('linking folder B only scans folder B and auto-sync does not re-add removed folder A novels', async () => {
+    const folderA: LinkedEpubFolder = {
+      id: 'folder-a',
+      name: 'FolderA',
+      uri: 'file:///var/mobile/Documents/FolderA',
+      addedAt: 100,
+      targetCategoryId: 1,
+    };
+    const folderB: LinkedEpubFolder = {
+      id: 'folder-b',
+      name: 'FolderB',
+      uri: 'file:///var/mobile/Documents/FolderB',
+      addedAt: 200,
+      targetCategoryId: 2,
+    };
+    const entryA = makeEntry(
+      'file:///var/mobile/Documents/FolderA/NovelA.epub',
+      'NovelA',
+      folderA,
+    );
+    const entryB = makeEntry(
+      'file:///var/mobile/Documents/FolderB/NovelB.epub',
+      'NovelB',
+      folderB,
+    );
+
+    // Step 1: Link folder A into category 1
+    mockedPickFolder.mockResolvedValueOnce(folderA);
+    mockedListEntries.mockResolvedValueOnce([entryA]);
+    mockedParseEpub.mockResolvedValueOnce(makeNovel(entryA.uri, 'Novel A'));
+    mockedAddNovel.mockResolvedValueOnce({ id: 101, alreadyExists: false });
+
+    const resultA = await linkInPlaceEpubFolderToLibrary(1);
+    expect(resultA).toEqual({
+      added: 1,
+      skipped: 0,
+      failed: 0,
+      cancelled: false,
+      folderName: 'FolderA',
+    });
+
+    // Step 2: Link folder B into category 2 (folder A is already linked)
+    mockedPickFolder.mockResolvedValueOnce(folderB);
+    mockedListEntries.mockResolvedValueOnce([entryB]);
+    mockedParseEpub.mockResolvedValueOnce(makeNovel(entryB.uri, 'Novel B'));
+    mockedAddNovel.mockResolvedValueOnce({ id: 102, alreadyExists: false });
+
+    const resultB = await linkInPlaceEpubFolderToLibrary(2);
+    expect(resultB).toEqual({
+      added: 1,
+      skipped: 0,
+      failed: 0,
+      cancelled: false,
+      folderName: 'FolderB',
+    });
+    expect(mockedListEntries).toHaveBeenLastCalledWith([folderB]);
+    expect(mockedAddNovel).toHaveBeenLastCalledWith(
+      expect.objectContaining({ name: 'Novel B' }),
+      2,
+    );
+    expect(mockedAddNovel).toHaveBeenCalledTimes(2);
+
+    // Step 3: Auto-sync after Novel A was removed (inLibrary: false row still tracked)
+    mockedListFolders.mockReturnValueOnce([folderB, folderA]);
+    mockedGetPaths.mockImplementationOnce(async options => {
+      if (options?.includeRemoved) {
+        return new Set([
+          '/var/mobile/Documents/FolderA/NovelA.epub',
+          '/var/mobile/Documents/FolderB/NovelB.epub',
+        ]);
+      }
+      return new Set(['/var/mobile/Documents/FolderB/NovelB.epub']);
+    });
+    mockedListEntries
+      .mockResolvedValueOnce([entryB])
+      .mockResolvedValueOnce([entryA]);
+
+    const syncResult = await syncLinkedEpubFoldersToLibrary();
+    expect(syncResult).toEqual({ added: 0, skipped: 2, failed: 0 });
+    expect(mockedGetPaths).toHaveBeenLastCalledWith({ includeRemoved: true });
+    expect(mockedAddNovel).toHaveBeenCalledTimes(2);
   });
 });

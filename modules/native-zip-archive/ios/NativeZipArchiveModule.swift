@@ -4,35 +4,56 @@ import ZIPFoundation
 
 private enum ZipBookmarkStore {
   static let defaultsKey = "lnreader.securityScopedBookmarks"
-
-  private static func canonicalPath(for url: URL) -> String {
-    url.resolvingSymlinksInPath().standardizedFileURL.path
-  }
+  private static let lock = NSLock()
 
   private static func normalizedKey(_ key: String) -> String {
     key.hasSuffix("/") && key.count > 1 ? String(key.dropLast()) : key
   }
 
-  static func acquireAccess(for url: URL) -> (() -> Void) {
-    let canonicalTarget = canonicalPath(for: url)
-    let rawTarget = url.standardizedFileURL.path
+  private static func loadBookmarks() -> [String: Data] {
+    lock.lock()
+    defer { lock.unlock() }
+    return UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+  }
+
+  private static func setBookmark(_ data: Data, forKey key: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    var dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
+    dict[key] = data
+    UserDefaults.standard.set(dict, forKey: defaultsKey)
+  }
+
+  private static func findMatch(in dict: [String: Data], for target: String) -> (key: String, data: Data)? {
     var matchedKey: String?
     var matchedData: Data?
-
-    objc_sync_enter(UserDefaults.standard)
-    let dict = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
     for (key, data) in dict {
       let normKey = normalizedKey(key)
-      let matchesCanonical = canonicalTarget == normKey || canonicalTarget.hasPrefix(normKey + "/")
-      let matchesRaw = rawTarget == normKey || rawTarget.hasPrefix(normKey + "/")
-      if matchesCanonical || matchesRaw {
+      if target == normKey || target.hasPrefix(normKey + "/") {
         if matchedKey == nil || normKey.count > normalizedKey(matchedKey!).count {
           matchedKey = key
           matchedData = data
         }
       }
     }
-    objc_sync_exit(UserDefaults.standard)
+    if let matchedKey, let matchedData {
+      return (matchedKey, matchedData)
+    }
+    return nil
+  }
+
+  static func acquireAccess(for url: URL) -> (() -> Void) {
+    let rawTarget = url.standardizedFileURL.path
+    let dict = loadBookmarks()
+    var match = findMatch(in: dict, for: rawTarget)
+    if match == nil && !dict.isEmpty {
+      let canonicalTarget = url.resolvingSymlinksInPath().standardizedFileURL.path
+      if canonicalTarget != rawTarget {
+        match = findMatch(in: dict, for: canonicalTarget)
+      }
+    }
+    let matchedKey = match?.key
+    let matchedData = match?.data
 
     var bookmarkedURL: URL?
     if let data = matchedData {
@@ -54,12 +75,7 @@ private enum ZipBookmarkStore {
              includingResourceValuesForKeys: nil,
              relativeTo: nil
            )) {
-          objc_sync_enter(UserDefaults.standard)
-          var updated = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Data] ?? [:]
-          updated[key] = refreshed
-          updated[canonicalPath(for: resolved)] = refreshed
-          UserDefaults.standard.set(updated, forKey: defaultsKey)
-          objc_sync_exit(UserDefaults.standard)
+          setBookmark(refreshed, forKey: key)
         }
       }
     }
@@ -199,19 +215,6 @@ public class NativeZipArchiveModule: Module {
     return data
   }
 
-  private func coordinateReading<T>(url: URL, _ work: (URL) throws -> T) throws -> T {
-    var coordinatorError: NSError?
-    var innerResult: Result<T, Error>?
-    let coordinator = NSFileCoordinator()
-    coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
-      innerResult = Result { try work(coordinatedURL) }
-    }
-    if let coordinatorError {
-      throw coordinatorError
-    }
-    return try innerResult!.get()
-  }
-
   private func indexArchive(url: URL, releaseAccess: @escaping () -> Void) throws -> IndexedArchive {
     let archive = try Archive(url: url, accessMode: .read)
     var files: [String: Entry] = [:]
@@ -330,9 +333,7 @@ public class NativeZipArchiveModule: Module {
           releaseSource()
         }
         do {
-          try self.coordinateReading(url: sourceURL) { coordinatedSource in
-            try self.performUnzip(sourceURL: coordinatedSource, destURL: destURL)
-          }
+          try self.performUnzip(sourceURL: sourceURL, destURL: destURL)
           promise.resolve(nil)
         } catch {
           promise.reject("UNZIP_FAILED", error.localizedDescription)
@@ -346,16 +347,14 @@ public class NativeZipArchiveModule: Module {
         let release = ZipBookmarkStore.acquireAccess(for: sourceURL)
         defer { release() }
         do {
-          let text: String? = try self.coordinateReading(url: sourceURL) { coordinatedSource in
-            let archive = try Archive(url: coordinatedSource, accessMode: .read)
-            let normalized = try self.relativeEntryPath(entryName)
-            guard let entry = archive[entryName] ?? archive[normalized] else {
-              return nil
-            }
-            let data = try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxEntryBytes)
-            return String(decoding: data, as: UTF8.self)
+          let archive = try Archive(url: sourceURL, accessMode: .read)
+          let normalized = try self.relativeEntryPath(entryName)
+          guard let entry = archive[entryName] ?? archive[normalized] else {
+            promise.resolve(nil)
+            return
           }
-          promise.resolve(text)
+          let data = try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxEntryBytes)
+          promise.resolve(String(decoding: data, as: UTF8.self))
         } catch is EntryTooLargeError {
           promise.reject("ENTRY_TOO_LARGE", "Entry is too large")
         } catch {
@@ -373,9 +372,7 @@ public class NativeZipArchiveModule: Module {
         }
         let release = ZipBookmarkStore.acquireAccess(for: sourceURL)
         do {
-          let indexed = try self.coordinateReading(url: sourceURL) { coordinatedSource in
-            try self.indexArchive(url: coordinatedSource, releaseAccess: release)
-          }
+          let indexed = try self.indexArchive(url: sourceURL, releaseAccess: release)
           self.archiveLock.lock()
           self.nextArchiveHandle += 1
           let handle = self.nextArchiveHandle

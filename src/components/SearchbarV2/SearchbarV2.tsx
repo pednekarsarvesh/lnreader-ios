@@ -1,5 +1,6 @@
 import React, { memo, useRef, useState } from 'react';
 import {
+  Platform,
   StyleSheet,
   View,
   TextInput,
@@ -148,9 +149,12 @@ const Searchbar: React.FC<SearcbarProps> = ({
                 }}
                 onPress={() => {
                   showExtraMenu(false);
-                  setTimeout(() => {
-                    button.onPress();
-                  }, 0);
+                  setTimeout(
+                    () => {
+                      button.onPress();
+                    },
+                    Platform.OS === 'ios' ? 250 : 0,
+                  );
                 }}
               />
             ))}

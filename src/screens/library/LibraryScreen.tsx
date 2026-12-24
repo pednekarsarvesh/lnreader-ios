@@ -227,13 +227,27 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
           if (result.cancelled) {
             return;
           }
-          showToast(
-            getString('libraryScreen.extraMenu.epubLinkedResult', {
-              added: result.added,
-              skipped: result.skipped,
-              failed: result.failed,
-            }),
-          );
+          if (
+            result.added === 0 &&
+            result.skipped === 0 &&
+            result.failed === 0
+          ) {
+            showToast('No .epub files found.');
+          } else {
+            const summary = getString(
+              'libraryScreen.extraMenu.epubLinkedResult',
+              {
+                added: result.added,
+                skipped: result.skipped,
+                failed: result.failed,
+              },
+            );
+            showToast(
+              result.failed > 0 && result.firstError
+                ? `${summary} — ${result.firstError}`
+                : summary,
+            );
+          }
           if (result.added > 0) {
             refetchLibrary();
           }
@@ -258,9 +272,10 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
 
   const linkEpubFolder = useCallback(
     async (categoryId?: number) => {
-      if (Platform.OS !== 'ios') {
+      if (Platform.OS !== 'ios' || isSyncingLinkedFolders) {
         return;
       }
+      isSyncingLinkedFolders = true;
       try {
         const result = await linkInPlaceEpubFolderToLibrary(
           categoryId ?? activeCategoryId,
@@ -269,13 +284,27 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
         if (result.cancelled) {
           return;
         }
-        showToast(
-          getString('libraryScreen.extraMenu.epubLinkedResult', {
-            added: result.added,
-            skipped: result.skipped,
-            failed: result.failed,
-          }),
-        );
+        if (result.added === 0 && result.skipped === 0 && result.failed === 0) {
+          showToast(
+            result.folderName
+              ? `No .epub files found in "${result.folderName}".`
+              : 'No .epub files found.',
+          );
+        } else {
+          const summary = getString(
+            'libraryScreen.extraMenu.epubLinkedResult',
+            {
+              added: result.added,
+              skipped: result.skipped,
+              failed: result.failed,
+            },
+          );
+          showToast(
+            result.failed > 0 && result.firstError
+              ? `${summary} — ${result.firstError}`
+              : summary,
+          );
+        }
         if (result.added > 0) {
           refetchLibrary();
         }
@@ -285,6 +314,8 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
             error: getErrorMessage(err),
           }),
         );
+      } finally {
+        isSyncingLinkedFolders = false;
       }
     },
     [activeCategoryId, refetchLibrary],

@@ -83,7 +83,7 @@ const decodeFileUriPath = (uri: string): string => {
 const canonicalizeInPlacePath = (uri: string): string => {
   const withoutScheme = uri
     .replace(/^in-place:\/\//i, '')
-    .replace(/^file:\/\//i, '');
+    .replace(/^file:\/\/(?:localhost)?/i, '');
   const decoded = decodeFileUriPath(withoutScheme);
   return decoded.replace(/^\/private\/var\//, '/var/').replace(/\/+$/, '');
 };
@@ -482,16 +482,21 @@ export const restoreLibrary = async (novel: NovelInfo) => {
   }
 };
 
-export const getInPlaceNovelCanonicalPaths = async (): Promise<Set<string>> => {
+export const getInPlaceNovelCanonicalPaths = async (
+  options: { includeRemoved?: boolean } = {},
+): Promise<Set<string>> => {
+  const { includeRemoved = false } = options;
+  const whereClause = includeRemoved
+    ? eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID)
+    : and(
+        eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID),
+        eq(novelSchema.inLibrary, true),
+      );
+
   const rows = await dbManager
     .select({ path: novelSchema.path })
     .from(novelSchema)
-    .where(
-      and(
-        eq(novelSchema.pluginId, LOCAL_FOLDER_EPUB_PLUGIN_ID),
-        eq(novelSchema.inLibrary, true),
-      ),
-    )
+    .where(whereClause)
     .all();
 
   const paths = new Set<string>();
