@@ -37,7 +37,7 @@ const patchOpSqliteForRn88 = projectRoot => {
     return;
   }
 
-  let contents = fs.readFileSync(opSqlitePath, 'utf8');
+  const contents = fs.readFileSync(opSqlitePath, 'utf8');
   if (!contents.includes('RCTCxxBridge')) {
     return;
   }
@@ -57,7 +57,7 @@ const patchOpSqliteForRn88 = projectRoot => {
     )
     .replace(
       runtimeBridgePattern,
-      'if (_bridge == nil || ![_bridge respondsToSelector:@selector(runtime)]) {\n    return @false;\n  }\n\n  auto jsiRuntime = (facebook::jsi::Runtime *)[_bridge runtime];',
+      'if (_bridge == nil) {\n    return @false;\n  }\n\n  auto jsiRuntime = (facebook::jsi::Runtime *)[_bridge runtime];',
     );
 
   if (updated !== contents) {

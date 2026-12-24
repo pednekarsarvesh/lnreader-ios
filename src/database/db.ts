@@ -359,26 +359,26 @@ let initialization: Promise<void> | undefined;
 
 export const initializeDatabase = () => {
   if (!initialization) {
-    setPragmas(_db);
-    repairInterruptedNovelMigration(_db);
-    repairInterruptedNovelSnapshot(_db);
-    repairChapterMigrationSnapshot(_db);
-    repairMigrationHistory(_db);
-    initialization = migrate(drizzleDb, getPendingMigrations(_db))
-      .then(() => {
-        runDatabaseBootstrap(_db);
-      })
-      .catch((error: Error) => {
-        // DrizzleQueryError keeps the native SQLite message (e.g. "FOREIGN KEY
-        // constraint failed") on `cause`; without it the reported trace ends at
-        // "params:" and the real reason is unrecoverable.
-        console.error(
-          'Database initialization failed:',
-          getErrorChainMessages(error).join(' Caused by: '),
-          error.stack,
-        );
-        throw error;
-      });
+    initialization = (async () => {
+      setPragmas(_db);
+      repairInterruptedNovelMigration(_db);
+      repairInterruptedNovelSnapshot(_db);
+      repairChapterMigrationSnapshot(_db);
+      repairMigrationHistory(_db);
+      await migrate(drizzleDb, getPendingMigrations(_db));
+      runDatabaseBootstrap(_db);
+    })().catch((error: unknown) => {
+      const err = error instanceof Error ? error : new Error(String(error));
+      // DrizzleQueryError keeps the native SQLite message (e.g. "FOREIGN KEY
+      // constraint failed") on `cause`; without it the reported trace ends at
+      // "params:" and the real reason is unrecoverable.
+      console.error(
+        'Database initialization failed:',
+        getErrorChainMessages(err).join(' Caused by: '),
+        err.stack,
+      );
+      throw err;
+    });
   }
   return initialization;
 };

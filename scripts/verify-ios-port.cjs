@@ -350,6 +350,17 @@ function checkIosAndEpubWiring() {
 }
 
 function checkNativePatches() {
+  const iosCustomizations = readText('plugins/withIosCustomizations.js');
+  if (
+    iosCustomizations.includes(
+      '[_bridge respondsToSelector:@selector(runtime)]',
+    )
+  ) {
+    fail(
+      'plugins/withIosCustomizations.js must not guard _bridge with respondsToSelector:@selector(runtime) (RCTBridgeProxy is an NSProxy without that override and fails OPSQLite.install()).',
+    );
+  }
+
   const opSqlitePath = path.join(
     ROOT,
     'node_modules',
