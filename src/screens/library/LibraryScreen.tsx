@@ -41,6 +41,7 @@ import { getString } from '@i18n/translations';
 import { getErrorMessage } from '@utils/error';
 import { showToast } from '@utils/showToast';
 import { FAB, Portal } from 'react-native-paper';
+import { BUILT_IN_CATEGORY_IDS } from '@database/constants';
 import {
   markAllChaptersRead,
   markAllChaptersUnread,
@@ -543,7 +544,7 @@ const LibraryScreen = ({ navigation }: LibraryScreenProps) => {
       {
         title: getString('libraryScreen.extraMenu.updateCategory'),
         onPress: () =>
-          categories[index]?.id !== 2 &&
+          categories[index]?.id !== BUILT_IN_CATEGORY_IDS.local &&
           backgroundTasks.enqueue({
             name: 'UPDATE_LIBRARY',
             data: {

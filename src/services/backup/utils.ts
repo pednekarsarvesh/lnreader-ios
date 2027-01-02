@@ -301,6 +301,8 @@ export const prepareBackupData = async (
                 ? cover.replace(APP_STORAGE_URI, '')
                 : null;
             }
+          } else if (cover?.startsWith('file://')) {
+            cover = null;
           }
           await NativeFile.writeFile(
             novelDirPath + '/' + novel.id + '.json',
@@ -648,7 +650,9 @@ export const restoreData = async (
           loaded.size = fileContent.length;
 
           const hasStoredCover = Boolean(
-            backupNovel.cover && !backupNovel.cover.startsWith('http'),
+            backupNovel.cover &&
+            !backupNovel.cover.startsWith('http') &&
+            !backupNovel.cover.startsWith('file://'),
           );
           if (hasStoredCover) {
             backupNovel.cover = APP_STORAGE_URI + backupNovel.cover;

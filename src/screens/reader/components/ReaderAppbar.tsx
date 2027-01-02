@@ -16,6 +16,7 @@ import { useNovelLayout } from '@screens/novel/NovelContext';
 import ReaderSearchbar from './ReaderSearchbar';
 import { ReaderSearchResult } from '../types';
 import { getString } from '@i18n/translations';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 
 interface ReaderAppbarProps {
   theme: ThemeColors;
@@ -55,6 +56,8 @@ const ReaderAppbar = ({
   const { chapter, novel, refetch } = useChapterContext();
   const { statusBarHeight } = useNovelLayout();
   const [menuVisible, setMenuVisible] = useState(false);
+  const isLinkedEpub = novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID;
+  const showOverflowMenu = !novel.isLocal || isLinkedEpub;
 
   const runMenuAction = useCallback((action: () => void) => {
     setMenuVisible(false);
@@ -152,7 +155,7 @@ const ReaderAppbar = ({
           color={bookmarked ? theme.primary : theme.onSurface}
           theme={theme}
         />
-        {!novel.isLocal ? (
+        {showOverflowMenu ? (
           <Menu
             visible={menuVisible}
             onDismiss={() => setMenuVisible(false)}
@@ -172,18 +175,24 @@ const ReaderAppbar = ({
               title={getString('webview.refresh')}
               onPress={() => runMenuAction(refetch)}
             />
-            <Menu.Item
-              title={getString('webview.openInWebView')}
-              onPress={() => runMenuAction(openInWebView)}
-            />
-            <Menu.Item
-              title={getString('webview.openInBrowser')}
-              onPress={() => runMenuAction(openInBrowser)}
-            />
-            <Menu.Item
-              title={getString('webview.share')}
-              onPress={() => runMenuAction(shareChapter)}
-            />
+            {!novel.isLocal ? (
+              <Menu.Item
+                title={getString('webview.openInWebView')}
+                onPress={() => runMenuAction(openInWebView)}
+              />
+            ) : null}
+            {!novel.isLocal ? (
+              <Menu.Item
+                title={getString('webview.openInBrowser')}
+                onPress={() => runMenuAction(openInBrowser)}
+              />
+            ) : null}
+            {!novel.isLocal ? (
+              <Menu.Item
+                title={getString('webview.share')}
+                onPress={() => runMenuAction(shareChapter)}
+              />
+            ) : null}
           </Menu>
         ) : null}
       </View>

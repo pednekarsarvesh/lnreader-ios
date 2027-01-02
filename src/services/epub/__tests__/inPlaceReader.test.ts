@@ -183,14 +183,32 @@ describe('inPlaceReader', () => {
     ).toBe('/var/mobile/Documents/EPUBs/My Book.epub');
   });
 
-  test('resolves CSS @import and url() assets without deleting active chapter cache dir', async () => {
-    const disk = new Set<string>();
+  test('extracts chapter assets into shared book assets dir, deduplicates across chapters, and invalidates on fingerprint change', async () => {
+    const disk = new Map<string, string>();
     mockedFile.exists.mockImplementation(async p => disk.has(p));
+    mockedFile.readFile.mockImplementation(async p => disk.get(p) ?? '');
+    mockedFile.writeFile.mockImplementation(async (p, content) => {
+      disk.set(p, content);
+    });
+    mockedFile.unlink.mockImplementation(async p => {
+      for (const key of Array.from(disk.keys())) {
+        if (key === p || key.startsWith(`${p}/`)) {
+          disk.delete(key);
+        }
+      }
+    });
     mockedZip.archiveEntryExists.mockResolvedValue(true);
     mockedZip.readArchiveFile.mockImplementation(async (_h, path) => {
       if (path === 'OEBPS/Text/ch1.xhtml') {
         return `<html><head><link rel="stylesheet" href="../Styles/main.css"/></head>
           <body><img src="../Images/scene.png"/><p>Hello</p></body></html>`;
+      }
+      if (path === 'OEBPS/Text/ch2.xhtml') {
+        return `<html><head><link rel="stylesheet" href="../Styles/main.css"/></head>
+          <body><img src="../Images/scene.png"/><p>Second</p></body></html>`;
+      }
+      if (path === 'OEBPS/Text/ch_empty.xhtml') {
+        return `<html><body><p>Text only</p></body></html>`;
       }
       if (path === 'OEBPS/Styles/main.css') {
         return `@import "base.css";\n.art { background: url("../Images/ornament.png"); }`;
@@ -202,43 +220,109 @@ describe('inPlaceReader', () => {
     });
     mockedZip.extractArchiveFile.mockImplementation(
       async (_h, _entry, dest) => {
-        disk.add(dest);
+        disk.set(dest, 'bytes');
       },
     );
-    mockedFile.readDir.mockImplementation(async bookDir => [
-      { name: 'old1', path: `${bookDir}/old1`, isDirectory: true },
-      { name: 'old2', path: `${bookDir}/old2`, isDirectory: true },
-      { name: 'old3', path: `${bookDir}/old3`, isDirectory: true },
-      { name: 'old4', path: `${bookDir}/old4`, isDirectory: true },
-      { name: 'old5', path: `${bookDir}/old5`, isDirectory: true },
-      { name: 'old6', path: `${bookDir}/old6`, isDirectory: true },
-      { name: 'old7', path: `${bookDir}/old7`, isDirectory: true },
-    ]);
 
-    const ref = `in-place://${encodeURIComponent('/docs/test.epub')}/${encodeURIComponent('OEBPS/Text/ch1.xhtml')}`;
-    const html = await loadInPlaceEpubChapter(ref);
+    const ref1 = `in-place://${encodeURIComponent('/docs/test.epub')}/${encodeURIComponent('OEBPS/Text/ch1.xhtml')}`;
+    const ref2 = `in-place://${encodeURIComponent('/docs/test.epub')}/${encodeURIComponent('OEBPS/Text/ch2.xhtml')}`;
+    const refEmpty = `in-place://${encodeURIComponent('/docs/test.epub')}/${encodeURIComponent('OEBPS/Text/ch_empty.xhtml')}`;
 
-    expect(html).toContain('body { line-height: 1.5; }');
-    expect(html).toContain(
-      "url('file:///var/mobile/Library/Caches%20with%20spaces/in-place-epub/chapters/",
+    mockedFile.fileSize.mockResolvedValue(1024);
+    const html1 = await loadInPlaceEpubChapter(ref1);
+
+    expect(html1).toContain('#LNReader-chapter { line-height: 1.5; }');
+    expect(html1).toMatch(
+      /url\('file:\/\/\/var\/mobile\/Library\/Caches%20with%20spaces\/in-place-epub\/chapters\/[0-9a-f]{8}\/assets\/img_[0-9a-f]{8}\.png'\)/,
     );
-    expect(html).toContain('<p>Hello</p>');
-    expect(html).not.toContain('@import');
+    expect(html1).toContain('<p>Hello</p>');
+    expect(html1).not.toContain('@import');
+    expect(mockedZip.extractArchiveFile).toHaveBeenCalledTimes(2);
     expect(mockedZip.extractArchiveFile).toHaveBeenCalledWith(
       42,
       'OEBPS/Images/ornament.png',
-      expect.stringContaining('img_'),
+      expect.stringMatching(/\/assets\/img_[0-9a-f]{8}\.png$/),
     );
     expect(mockedZip.extractArchiveFile).toHaveBeenCalledWith(
       42,
       'OEBPS/Images/scene.png',
-      expect.stringContaining('img_'),
+      expect.stringMatching(/\/assets\/img_[0-9a-f]{8}\.png$/),
     );
-    expect(mockedFile.unlink).toHaveBeenCalled();
-    expect(mockedFile.unlink).not.toHaveBeenCalledWith(
-      expect.stringMatching(/14aa7970$/),
+
+    // Second chapter referencing the same assets reuses cached files with no re-extraction or eviction
+    await loadInPlaceEpubChapter(ref2);
+    expect(mockedZip.extractArchiveFile).toHaveBeenCalledTimes(2);
+    expect(mockedFile.unlink).not.toHaveBeenCalled();
+
+    // Fingerprint change detected even on a 0-asset chapter
+    mockedFile.fileSize.mockResolvedValue(2048);
+    const emptyHtml = await loadInPlaceEpubChapter(refEmpty);
+    expect(emptyHtml).toContain('<p>Text only</p>');
+    expect(mockedFile.unlink).toHaveBeenCalledWith(
+      expect.stringMatching(/\/chapters\/[0-9a-f]{8}$/),
     );
+
+    // Subsequent asset chapter re-extracts under the new fingerprint
+    await loadInPlaceEpubChapter(ref1);
+    expect(mockedZip.extractArchiveFile).toHaveBeenCalledTimes(4);
     expect(mockedZip.closeArchive).toHaveBeenCalledWith(42);
+  });
+
+  test('falls back to XHTML cover document image and extracts dc:contributor as artist', async () => {
+    const filesOnDisk = new Set<string>();
+    mockedFile.exists.mockImplementation(async p => filesOnDisk.has(p));
+    mockedZip.archiveEntryExists.mockImplementation(async (_h, entry) =>
+      [
+        'META-INF/container.xml',
+        'OEBPS/content.opf',
+        'OEBPS/Text/cover.xhtml',
+        'OEBPS/Images/front.jpg',
+      ].includes(entry),
+    );
+    mockedZip.readArchiveFile.mockImplementation(async (_h, path) => {
+      if (path === 'META-INF/container.xml') {
+        return '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>';
+      }
+      if (path === 'OEBPS/content.opf') {
+        return `<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Illustrated Novel</dc:title>
+            <dc:creator>Writer</dc:creator>
+            <dc:contributor>Artist Name</dc:contributor>
+            <meta name="cover" content="cover-page"/>
+          </metadata>
+          <manifest>
+            <item id="backcover" href="Images/backcover.jpg" media-type="image/jpeg"/>
+            <item id="cover-page" href="Text/cover.xhtml" media-type="application/xhtml+xml"/>
+            <item id="front" href="Images/front.jpg" media-type="image/jpeg"/>
+            <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="cover-page" linear="no"/>
+            <itemref idref="ch1"/>
+          </spine>
+        </package>`;
+      }
+      if (path === 'OEBPS/Text/cover.xhtml') {
+        return '<html><body><img src="../Images/front.jpg"/></body></html>';
+      }
+      return '';
+    });
+    mockedZip.extractArchiveFile.mockImplementation(
+      async (_h, _entry, dest) => {
+        filesOnDisk.add(dest);
+      },
+    );
+
+    const novel = await openAndParseInPlaceEpub('/docs/illustrated.epub');
+    expect(novel.artist).toBe('Artist Name');
+    expect(novel.chapters).toHaveLength(2);
+    expect(mockedZip.extractArchiveFile).toHaveBeenCalledWith(
+      42,
+      'OEBPS/Images/front.jpg',
+      expect.stringMatching(/\/covers\/[0-9a-f]{8}\.jpg$/),
+    );
+    expect(novel.cover).toMatch(/\/covers\/[0-9a-f]{8}\.jpg$/);
   });
 
   test('buildInPlaceNovelPath canonicalizes file URIs and preserves in-place/content schemes', () => {

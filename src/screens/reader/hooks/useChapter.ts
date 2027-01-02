@@ -15,6 +15,7 @@ import {
   useTracker,
 } from '@hooks/persisted';
 import { fetchChapter, fetchPage } from '@services/plugin/fetch';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { NOVEL_STORAGE } from '@utils/Storages';
 import {
   RefObject,
@@ -211,6 +212,9 @@ export default function useChapter(
    */
   const loadChapterText = useCallback(
     async (chap: ChapterInfo) => {
+      if (novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
+        return await fetchChapter(novel.pluginId, chap.path);
+      }
       const filePath = `${NOVEL_STORAGE}/${novel.pluginId}/${chap.novelId}/${chap.id}/index.html`;
       try {
         return await NativeFile.readFile(filePath);

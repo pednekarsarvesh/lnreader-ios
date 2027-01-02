@@ -2,7 +2,11 @@ import * as cheerio from 'cheerio';
 import { NOVEL_STORAGE } from '@utils/Storages';
 import { Plugin, PluginError } from '@plugins/types';
 import { downloadFile } from '@plugins/helpers/fetch';
-import { getPlugin } from '@plugins/pluginManager';
+import {
+  getPlugin,
+  LOCAL_FOLDER_EPUB_PLUGIN_ID,
+  LOCAL_PLUGIN_ID,
+} from '@plugins/pluginManager';
 import { getString } from '@i18n/translations';
 import { getChapter } from '@database/queries/ChapterQueries';
 import { sleep } from '@utils/sleep';
@@ -75,6 +79,13 @@ const downloadChapter = async (chapterId: number) => {
   const novel = await getNovelById(chapter.novelId);
   if (!novel) {
     throw new Error('Novel not found for chapter: ' + chapter.name);
+  }
+  if (
+    novel.isLocal ||
+    novel.pluginId === LOCAL_PLUGIN_ID ||
+    novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID
+  ) {
+    return;
   }
   const plugin = getPlugin(novel.pluginId);
   if (!plugin) {

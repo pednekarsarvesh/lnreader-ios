@@ -1,15 +1,29 @@
 import { ChapterInfo, NovelInfo } from '@database/types';
+import {
+  LOCAL_FOLDER_EPUB_PLUGIN_ID,
+  LOCAL_PLUGIN_ID,
+} from '@plugins/pluginManager';
 import { backgroundTasks } from '@services/backgroundTasks';
 import { useDownloadIndex } from './useBackgroundTasks';
 
 export const DOWNLOAD_QUEUE = 'DOWNLOAD';
 export const CHAPTER_DOWNLOADING = 'CHAPTER_DOWNLOADING';
 
+const isLocalNovel = (novel: NovelInfo): boolean =>
+  Boolean(
+    novel.isLocal ||
+    novel.pluginId === LOCAL_PLUGIN_ID ||
+    novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID,
+  );
+
 export default function useDownload() {
   const { chapterIds: downloadingChapterIds, novelIds: downloadingNovelIds } =
     useDownloadIndex();
 
-  const downloadChapter = (novel: NovelInfo, chapter: ChapterInfo) =>
+  const downloadChapter = (novel: NovelInfo, chapter: ChapterInfo) => {
+    if (isLocalNovel(novel)) {
+      return;
+    }
     backgroundTasks.enqueue({
       name: 'DOWNLOAD_CHAPTER',
       data: {
@@ -19,10 +33,14 @@ export default function useDownload() {
         chapters: [{ chapterId: chapter.id, chapterName: chapter.name }],
       },
     });
+  };
   const downloadChapters = (
     novel: NovelInfo,
     chapters: Pick<ChapterInfo, 'id' | 'name'>[],
-  ) =>
+  ) => {
+    if (isLocalNovel(novel)) {
+      return;
+    }
     backgroundTasks.enqueue({
       name: 'DOWNLOAD_CHAPTER',
       data: {
@@ -35,6 +53,7 @@ export default function useDownload() {
         })),
       },
     });
+  };
   const resumeDownload = () => backgroundTasks.resumeAll();
 
   const pauseDownload = () => backgroundTasks.pauseAll();

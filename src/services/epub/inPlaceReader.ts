@@ -10,6 +10,7 @@ import { getMMKVObject, setMMKVObject } from '@utils/mmkv/mmkv';
 import {
   buildInPlaceChapterRef,
   extractChapterDependencies,
+  extractCoverImageFromDocument,
   extractCssDependencies,
   extractHtmlTitle,
   normalizeZipPath,
@@ -49,14 +50,12 @@ const COVER_EXTENSIONS = [
   '.cover',
 ] as const;
 
-const MAX_CACHED_CHAPTER_DIRS = 6;
 const MAX_CSS_IMPORTS = 32;
 const naturalCollator = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: 'base',
 });
 
-const recentChapterDirsByBook = new Map<string, string[]>();
 const bookCacheLocks = new Map<string, Promise<void>>();
 
 export interface LinkedEpubFolder {
@@ -544,41 +543,6 @@ export const listFolderEpubEntries = async (
   return allEntries;
 };
 
-const touchRecentChapterDir = (bookDir: string, chapterDirName: string) => {
-  const list = recentChapterDirsByBook.get(bookDir) ?? [];
-  const next = list.filter(name => name !== chapterDirName);
-  next.push(chapterDirName);
-  recentChapterDirsByBook.set(bookDir, next);
-  return next;
-};
-
-const pruneBookChapterCache = async (
-  bookCacheDir: string,
-  activeChapterDirName: string,
-): Promise<void> => {
-  try {
-    const recent = touchRecentChapterDir(bookCacheDir, activeChapterDirName);
-    const dirs = await NativeFile.readDir(bookCacheDir);
-    const cacheDirs = dirs.filter(item => item.isDirectory);
-    if (cacheDirs.length <= MAX_CACHED_CHAPTER_DIRS) {
-      return;
-    }
-    const recentIndex = new Map(recent.map((name, idx) => [name, idx]));
-    const evictable = cacheDirs
-      .filter(dir => dir.name !== activeChapterDirName)
-      .sort(
-        (a, b) =>
-          (recentIndex.get(a.name) ?? -1) - (recentIndex.get(b.name) ?? -1),
-      );
-    const staleCount = cacheDirs.length - MAX_CACHED_CHAPTER_DIRS;
-    for (const dir of evictable.slice(0, staleCount)) {
-      await NativeFile.unlink(dir.path).catch(() => {});
-    }
-  } catch {
-    // Ignore cache pruning failures
-  }
-};
-
 export const openAndParseInPlaceEpub = async (
   epubPathOrUri: string,
 ): Promise<SourceNovel> => {
@@ -635,9 +599,39 @@ export const openAndParseInPlaceEpub = async (
       resolvedEpubTarget,
       fingerprint,
     );
-    if (!coverUri && opf.coverPath) {
+    let coverEntryPath = opf.coverPath;
+    if (!coverUri && !coverEntryPath && opf.coverDocumentPath) {
+      const coverDocHtml = await readArchiveTextIfExists(
+        handle,
+        opf.coverDocumentPath,
+      );
+      if (coverDocHtml) {
+        const extractedCoverPath = extractCoverImageFromDocument(
+          coverDocHtml,
+          opf.coverDocumentPath,
+        );
+        if (
+          extractedCoverPath &&
+          (await NativeZipArchive.archiveEntryExists(
+            handle,
+            extractedCoverPath,
+          ).catch(() => false))
+        ) {
+          coverEntryPath = extractedCoverPath;
+        }
+      }
+      if (!coverEntryPath) {
+        const fallbackCover = Object.values(opf.manifestById).find(
+          item =>
+            item.mediaType.toLowerCase().startsWith('image/') &&
+            /cover/i.test(`${item.id} ${item.href}`),
+        );
+        coverEntryPath = fallbackCover?.resolvedPath;
+      }
+    }
+    if (!coverUri && coverEntryPath) {
       try {
-        const coverExt = getExtension(opf.coverPath, '.cover');
+        const coverExt = getExtension(coverEntryPath, '.cover');
         const coversDir = `${getCacheRoot()}/covers`;
         await NativeFile.mkdir(coversDir);
         const bookKey = fnv1aHash(resolvedEpubTarget);
@@ -650,7 +644,7 @@ export const openAndParseInPlaceEpub = async (
         const coverDest = `${coversDir}/${bookKey}${coverExt}`;
         await NativeZipArchive.extractArchiveFile(
           handle,
-          opf.coverPath,
+          coverEntryPath,
           coverDest,
         );
         await NativeFile.writeFile(
@@ -683,6 +677,7 @@ export const openAndParseInPlaceEpub = async (
       path: epubPathOrUri,
       cover: coverUri,
       author: opf.author,
+      artist: opf.artist,
       summary: opf.summary,
       genres: opf.genres,
       status: NovelStatus.Completed,
@@ -750,64 +745,61 @@ export const loadInPlaceEpubChapter = async (
       new Set([...deps.imagePaths, ...cssAssetPaths]),
     );
     const bookDir = `${getCacheRoot()}/chapters/${fnv1aHash(resolvedEpubPath)}`;
-    const chapterDirName = fnv1aHash(parsed.entryPath);
-    const chapterDir = `${bookDir}/${chapterDirName}`;
+    const assetsDir = `${bookDir}/assets`;
     const assetUriByEntryPath: Record<string, string> = {};
 
-    if (allAssetPaths.length > 0) {
-      await withBookCacheLock(bookDir, async () => {
-        const fingerprintPath = `${bookDir}/.fingerprint`;
-        if (fingerprint !== '0') {
-          let storedFingerprint: string | null = null;
-          try {
-            if (await NativeFile.exists(fingerprintPath)) {
-              storedFingerprint = (
-                await NativeFile.readFile(fingerprintPath)
-              ).trim();
-            }
-          } catch {
-            storedFingerprint = null;
+    await withBookCacheLock(bookDir, async () => {
+      const fingerprintPath = `${bookDir}/.fingerprint`;
+      let storedFingerprint: string | null = null;
+      if (fingerprint !== '0') {
+        try {
+          if (await NativeFile.exists(fingerprintPath)) {
+            storedFingerprint = (
+              await NativeFile.readFile(fingerprintPath)
+            ).trim();
           }
-          if (storedFingerprint && storedFingerprint !== fingerprint) {
-            await NativeFile.unlink(bookDir).catch(() => {});
-            recentChapterDirsByBook.delete(bookDir);
-          }
+        } catch {
+          storedFingerprint = null;
         }
-
-        await NativeFile.mkdir(chapterDir);
-        if (fingerprint !== '0') {
-          await NativeFile.writeFile(fingerprintPath, fingerprint).catch(
-            () => {},
-          );
+        if (storedFingerprint && storedFingerprint !== fingerprint) {
+          await NativeFile.unlink(bookDir).catch(() => {});
+          storedFingerprint = null;
         }
+      }
 
-        for (let i = 0; i < allAssetPaths.length; i++) {
-          const assetEntry = allAssetPaths[i];
-          const ext = getExtension(assetEntry, '.img');
-          const destPath = `${chapterDir}/img_${fnv1aHash(assetEntry)}${ext}`;
-          try {
-            if (!(await NativeFile.exists(destPath))) {
-              if (
-                await NativeZipArchive.archiveEntryExists(handle, assetEntry)
-              ) {
-                await NativeZipArchive.extractArchiveFile(
-                  handle,
-                  assetEntry,
-                  destPath,
-                );
-              }
+      if (allAssetPaths.length === 0) {
+        return;
+      }
+
+      await NativeFile.mkdir(assetsDir);
+      if (fingerprint !== '0' && storedFingerprint !== fingerprint) {
+        await NativeFile.writeFile(fingerprintPath, fingerprint).catch(
+          () => {},
+        );
+      }
+
+      for (let i = 0; i < allAssetPaths.length; i++) {
+        const assetEntry = allAssetPaths[i];
+        const ext = getExtension(assetEntry, '.img');
+        const destPath = `${assetsDir}/img_${fnv1aHash(assetEntry)}${ext}`;
+        try {
+          if (!(await NativeFile.exists(destPath))) {
+            if (await NativeZipArchive.archiveEntryExists(handle, assetEntry)) {
+              await NativeZipArchive.extractArchiveFile(
+                handle,
+                assetEntry,
+                destPath,
+              );
             }
-            if (await NativeFile.exists(destPath)) {
-              assetUriByEntryPath[assetEntry] = toSafeFileUri(destPath);
-            }
-          } catch {
-            // Skip broken asset reference without blocking text
           }
+          if (await NativeFile.exists(destPath)) {
+            assetUriByEntryPath[assetEntry] = toSafeFileUri(destPath);
+          }
+        } catch {
+          // Skip broken asset reference without blocking text
         }
-
-        await pruneBookChapterCache(bookDir, chapterDirName);
-      });
-    }
+      }
+    });
 
     const cssBlocks = orderedCssEntries.map(({ entryPath, cssText }) =>
       rewriteCssUrls(cssText, entryPath, assetUriByEntryPath, true),

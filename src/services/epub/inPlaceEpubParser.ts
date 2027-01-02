@@ -182,9 +182,11 @@ export interface ParsedOpfManifestItem {
 export interface ParsedOpfData {
   title?: string;
   author?: string;
+  artist?: string;
   summary?: string;
   genres?: string;
   coverPath?: string;
+  coverDocumentPath?: string;
   tocPath?: string;
   navPath?: string;
   spineItems: ParsedOpfManifestItem[];
@@ -285,11 +287,76 @@ const stripBasicHtml = (raw: string): string =>
 export const extractHtmlTitle = (rawHtml: string): string =>
   load(rawHtml)('title').first().text().trim();
 
+const isExternalOrDataUri = (value: string): boolean =>
+  /^(?:https?:|data:|mailto:|tel:|file:|javascript:|#)/i.test(value.trim());
+
+const isImageObjectElement = (
+  typeAttr: string | undefined,
+  dataAttr: string | undefined,
+): boolean => {
+  const type = (typeAttr ?? '').trim().toLowerCase();
+  if (type.startsWith('image/')) {
+    return true;
+  }
+  if (!type && dataAttr) {
+    return /\.(?:jpe?g|png|webp|gif|svg|bmp|avif)(?:[?#].*)?$/i.test(
+      dataAttr.trim(),
+    );
+  }
+  return false;
+};
+
+export const extractCoverImageFromDocument = (
+  rawHtml: string,
+  coverDocPath: string,
+): string | undefined => {
+  const $ = load(expandNonVoidSelfClosingHtmlTags(rawHtml));
+  let resolvedCover: string | undefined;
+
+  $('img[src], image, object[data]').each((_, el) => {
+    if (resolvedCover) {
+      return;
+    }
+    const $el = $(el);
+    const tagName = (el as { tagName?: string; name?: string }).tagName ?? '';
+    const localName = tagName.split(':').pop()?.toLowerCase() ?? '';
+    let rawRef: string | undefined;
+    if (localName === 'img') {
+      rawRef = $el.attr('src')?.trim();
+    } else if (localName === 'image') {
+      rawRef = ($el.attr('href') ?? $el.attr('xlink:href'))?.trim();
+    } else if (localName === 'object') {
+      const data = $el.attr('data')?.trim();
+      const type = $el.attr('type')?.trim();
+      if (isImageObjectElement(type, data)) {
+        rawRef = data;
+      }
+    }
+    if (rawRef && !isExternalOrDataUri(rawRef)) {
+      resolvedCover = resolveZipRelativePath(coverDocPath, rawRef);
+    }
+  });
+
+  return resolvedCover;
+};
+
+const isHtmlManifestItem = (item?: ParsedOpfManifestItem): boolean =>
+  Boolean(
+    item &&
+    (/^(?:application\/xhtml\+xml|text\/html)$/i.test(item.mediaType) ||
+      (!item.mediaType && /\.(?:x?html?)$/i.test(item.href))),
+  );
+
 export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
   const $ = load(xml, { xmlMode: true });
 
+  const metadataNode = $('*')
+    .filter((_, el) => getTagLocalName(el) === 'metadata')
+    .first();
+  const metadataDescendants = metadataNode.find('*');
+
   const findMetadataText = (localName: string): string | undefined => {
-    const match = $('*')
+    const match = metadataDescendants
       .filter((_, el) => getTagLocalName(el) === localName)
       .first()
       .text()
@@ -299,11 +366,12 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
 
   const title = findMetadataText('title');
   const author = findMetadataText('creator');
+  const artist = findMetadataText('contributor');
   const rawSummary = findMetadataText('description');
   const summary = rawSummary ? stripBasicHtml(rawSummary) : undefined;
 
   const subjectList: string[] = [];
-  $('*').each((_, el) => {
+  metadataDescendants.each((_, el) => {
     if (getTagLocalName(el) === 'subject') {
       const value = $(el).text().trim();
       if (value && !subjectList.includes(value)) {
@@ -340,7 +408,7 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
   });
 
   let coverIdFromMeta: string | undefined;
-  $('*').each((_, el) => {
+  metadataDescendants.each((_, el) => {
     if (
       getTagLocalName(el) === 'meta' &&
       $(el).attr('name')?.toLowerCase() === 'cover'
@@ -364,18 +432,29 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
   const metaCoverItem = coverIdFromMeta
     ? manifestById[coverIdFromMeta]
     : undefined;
-  const coverItem =
+  const exactCoverItem = manifestById['cover-image'];
+  const preferredCoverItem =
     (isImageManifestItem(metaCoverItem) ? metaCoverItem : undefined) ||
     manifestItems.find(
       item =>
         item.properties.includes('cover-image') &&
         (!item.mediaType || item.mediaType.toLowerCase().startsWith('image/')),
     ) ||
-    manifestItems.find(
-      item =>
-        item.mediaType.toLowerCase().startsWith('image/') &&
-        /cover/i.test(`${item.id} ${item.href}`),
-    );
+    (isImageManifestItem(exactCoverItem) ? exactCoverItem : undefined);
+
+  const coverDocumentPath =
+    !preferredCoverItem && isHtmlManifestItem(metaCoverItem)
+      ? metaCoverItem?.resolvedPath
+      : undefined;
+
+  const genericCoverItem = manifestItems.find(
+    item =>
+      item.mediaType.toLowerCase().startsWith('image/') &&
+      /cover/i.test(`${item.id} ${item.href}`),
+  );
+
+  const coverItem =
+    preferredCoverItem ?? (coverDocumentPath ? undefined : genericCoverItem);
 
   const spineEl = $('*')
     .filter((_, el) => getTagLocalName(el) === 'spine')
@@ -386,8 +465,7 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
     manifestItems.find(item => item.mediaType === 'application/x-dtbncx+xml');
   const navItem = manifestItems.find(item => item.properties.includes('nav'));
 
-  const allItemRefs: ParsedOpfManifestItem[] = [];
-  const linearItems: ParsedOpfManifestItem[] = [];
+  const spineItems: ParsedOpfManifestItem[] = [];
 
   spineEl.children().each((_, el) => {
     if (getTagLocalName(el) !== 'itemref') {
@@ -401,22 +479,20 @@ export const parseOpfXml = (xml: string, opfPath: string): ParsedOpfData => {
     if (!item) {
       return;
     }
-    allItemRefs.push(item);
-    const linear = $(el).attr('linear')?.trim().toLowerCase();
-    if (linear !== 'no') {
-      linearItems.push(item);
-    }
+    spineItems.push(item);
   });
 
   return {
     title,
     author,
+    artist,
     summary,
     genres,
     coverPath: coverItem?.resolvedPath,
+    coverDocumentPath,
     tocPath: ncxItem?.resolvedPath,
     navPath: navItem?.resolvedPath,
-    spineItems: linearItems.length ? linearItems : allItemRefs,
+    spineItems,
     manifestById,
   };
 };
@@ -463,9 +539,21 @@ export const parseNavToc = (
   const $ = load(html);
   const titlesByPath: Record<string, string> = {};
 
-  let anchors = $('nav[epub\\:type*="toc"] a, nav[role="doc-toc"] a');
+  let anchors = $('nav[epub\\:type~="toc"] a, nav[role="doc-toc"] a');
   if (!anchors.length) {
-    anchors = $('nav a');
+    anchors = $('nav[epub\\:type*="toc"] a');
+  }
+  if (!anchors.length) {
+    anchors = $('nav')
+      .filter((_, el) => {
+        const epubType = ($(el).attr('epub:type') ?? '').toLowerCase();
+        const role = ($(el).attr('role') ?? '').toLowerCase();
+        if (/(?:^|\s)(?:landmarks|page-list|loi|lot)(?:\s|$)/.test(epubType)) {
+          return false;
+        }
+        return role !== 'doc-pagelist' && role !== 'doc-landmarks';
+      })
+      .find('a');
   }
 
   anchors.each((_, el) => {
@@ -493,13 +581,236 @@ export interface CssAssetDependencies {
   assetPaths: string[];
 }
 
-const isExternalOrDataUri = (value: string): boolean =>
-  /^(?:https?:|data:|mailto:|tel:|file:|javascript:|#)/i.test(value.trim());
-
 const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
 const CSS_IMPORT_RE =
   /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)|"([^"]+)"|'([^']+)')[^;]*;?/gi;
 const CSS_URL_RE = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
+const RECURSIVE_AT_RULE_RE =
+  /^@(?:media|supports|layer|container|document|scope)(?:\s|\(|$)/i;
+const ROOT_SELECTOR_START_RE = /^(?:html|body|:root)(?=$|[\s>+~.:#\[])/i;
+const ROOT_SELECTOR_CHAIN_RE =
+  /^[\s>+~]+(?:html|body|:root)(?=$|[\s>+~.:#\[])/i;
+
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const splitTopLevelSelectors = (selectorList: string): string[] => {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const len = selectorList.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = selectorList[i];
+    if (ch === '/' && selectorList[i + 1] === '*') {
+      const end = selectorList.indexOf('*/', i + 2);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        if (selectorList[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (selectorList[i] === quote) {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']' && bracketDepth > 0) {
+      bracketDepth--;
+    } else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(selectorList.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(selectorList.slice(start));
+  return parts;
+};
+
+const scopeSingleSelector = (raw: string, scopeSelector: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (
+    trimmed === scopeSelector ||
+    new RegExp(`^${escapeRegExp(scopeSelector)}(?:[\\s>+~.:#\\[]|$)`).test(
+      trimmed,
+    )
+  ) {
+    return trimmed;
+  }
+  if (ROOT_SELECTOR_START_RE.test(trimmed)) {
+    let rest = trimmed.replace(ROOT_SELECTOR_START_RE, '');
+    while (ROOT_SELECTOR_CHAIN_RE.test(rest)) {
+      rest = rest.replace(ROOT_SELECTOR_CHAIN_RE, '');
+    }
+    return `${scopeSelector}${rest}`;
+  }
+  return `${scopeSelector} ${trimmed}`;
+};
+
+const findMatchingBrace = (css: string, openIndex: number): number => {
+  let depth = 0;
+  let i = openIndex;
+  const len = css.length;
+  while (i < len) {
+    const ch = css[i];
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      i = end === -1 ? len : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        if (css[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (css[i] === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i++;
+  }
+  return -1;
+};
+
+export const EPUB_CSS_SCOPE_SELECTOR = '#LNReader-chapter';
+
+/**
+ * Scope EPUB stylesheet rules to the reader chapter container so author CSS
+ * cannot bleed into reader UI chrome or override document-level html/body.
+ * Leaves @font-face / @keyframes / @page untouched and recurses into grouping
+ * at-rules such as @media and @supports.
+ */
+export const scopeEpubCss = (
+  cssText: string,
+  scopeSelector = EPUB_CSS_SCOPE_SELECTOR,
+): string => {
+  if (!cssText) {
+    return cssText;
+  }
+  let out = '';
+  let i = 0;
+  const len = cssText.length;
+
+  while (i < len) {
+    const ch = cssText[i];
+    if (/\s/.test(ch)) {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && cssText[i + 1] === '*') {
+      const end = cssText.indexOf('*/', i + 2);
+      const stop = end === -1 ? len : end + 2;
+      out += cssText.slice(i, stop);
+      i = stop;
+      continue;
+    }
+
+    const preludeStart = i;
+    let stopChar = '';
+    while (i < len) {
+      const cur = cssText[i];
+      if (cur === '/' && cssText[i + 1] === '*') {
+        const end = cssText.indexOf('*/', i + 2);
+        i = end === -1 ? len : end + 2;
+        continue;
+      }
+      if (cur === '"' || cur === "'") {
+        const quote = cur;
+        i++;
+        while (i < len) {
+          if (cssText[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (cssText[i] === quote) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (cur === '{' || cur === ';') {
+        stopChar = cur;
+        break;
+      }
+      i++;
+    }
+
+    if (!stopChar) {
+      out += cssText.slice(preludeStart);
+      break;
+    }
+
+    const prelude = cssText.slice(preludeStart, i);
+    if (stopChar === ';') {
+      out += `${prelude};`;
+      i++;
+      continue;
+    }
+
+    const closeIndex = findMatchingBrace(cssText, i);
+    if (closeIndex === -1) {
+      out += cssText.slice(preludeStart);
+      break;
+    }
+
+    const inner = cssText.slice(i + 1, closeIndex);
+    const trimmedPrelude = prelude.trim();
+    if (trimmedPrelude.startsWith('@')) {
+      if (RECURSIVE_AT_RULE_RE.test(trimmedPrelude)) {
+        out += `${prelude}{${scopeEpubCss(inner, scopeSelector)}}`;
+      } else {
+        out += `${prelude}{${inner}}`;
+      }
+    } else {
+      const scopedSelectors: string[] = [];
+      for (const part of splitTopLevelSelectors(trimmedPrelude)) {
+        const scoped = scopeSingleSelector(part, scopeSelector);
+        if (scoped && !scopedSelectors.includes(scoped)) {
+          scopedSelectors.push(scoped);
+        }
+      }
+      const trailingSpace = /\s+$/.exec(prelude)?.[0] ?? ' ';
+      out += `${scopedSelectors.join(', ')}${trailingSpace}{${inner}}`;
+    }
+    i = closeIndex + 1;
+  }
+
+  return out;
+};
 
 export const extractCssDependencies = (
   cssText: string,
@@ -665,6 +976,17 @@ export const extractChapterDependencies = (
     }
   });
 
+  $('object[data]').each((_, el) => {
+    const data = $(el).attr('data')?.trim();
+    const type = $(el).attr('type')?.trim();
+    if (!data || isExternalOrDataUri(data)) {
+      return;
+    }
+    if (isImageObjectElement(type, data)) {
+      imgSet.add(resolveZipRelativePath(chapterEntryPath, data));
+    }
+  });
+
   $('style').each((_, el) => {
     const cssText = $(el).html();
     if (!cssText) {
@@ -708,6 +1030,44 @@ export const rewriteInPlaceChapterHtml = ({
   imageUriByEntryPath: Record<string, string>;
 }): string => {
   const $ = load(expandNonVoidSelfClosingHtmlTags(rawHtml));
+
+  $('object').each((_, el) => {
+    const $obj = $(el);
+    const data = $obj.attr('data')?.trim();
+    const type = $obj.attr('type')?.trim();
+    const fallbackImg = $obj.find('img').first();
+    if (data && isImageObjectElement(type, data)) {
+      const localUri = isExternalOrDataUri(data)
+        ? /^(?:https?:|data:image\/)/i.test(data)
+          ? data
+          : undefined
+        : imageUriByEntryPath[resolveZipRelativePath(chapterEntryPath, data)];
+      if (localUri) {
+        const $img = $('<img>').attr('src', localUri);
+        for (const attrName of ['width', 'height', 'class', 'id', 'style']) {
+          const val = $obj.attr(attrName);
+          if (val) {
+            $img.attr(attrName, val);
+          }
+        }
+        const alt =
+          fallbackImg.attr('alt') ??
+          $obj.attr('aria-label') ??
+          $obj.attr('title') ??
+          $obj.text().trim();
+        if (alt) {
+          $img.attr('alt', alt);
+        }
+        $obj.replaceWith($img);
+        return;
+      }
+    }
+    if (fallbackImg.length > 0) {
+      $obj.replaceWith(fallbackImg);
+      return;
+    }
+    $obj.remove();
+  });
 
   $('script, iframe, object, embed, base, link[rel*="stylesheet"]').remove();
 
@@ -763,6 +1123,81 @@ export const rewriteInPlaceChapterHtml = ({
     }
   });
 
+  // Unwrap image-only <svg> wrappers (matching EpubChapterNormalizer.cpp) so
+  // covers and illustrations render as responsive <img> elements.
+  $('svg').each((_, svgEl) => {
+    const $svg = $(svgEl);
+    const imageEls: (typeof svgEl)[] = [];
+    let description = '';
+    let canUnwrap = true;
+
+    for (const child of $svg.contents().toArray()) {
+      if (child.type === 'text') {
+        if (child.data?.trim()) {
+          canUnwrap = false;
+          break;
+        }
+        continue;
+      }
+      if (child.type !== 'tag') {
+        continue;
+      }
+      const tagName = child.tagName?.toLowerCase() ?? '';
+      const localName = tagName.includes(':')
+        ? tagName.slice(tagName.indexOf(':') + 1)
+        : tagName;
+      if (localName === 'image') {
+        const href = (
+          $(child).attr('href') ?? $(child).attr('xlink:href')
+        )?.trim();
+        if (!href) {
+          canUnwrap = false;
+          break;
+        }
+        imageEls.push(child);
+      } else if (localName === 'title' || localName === 'desc') {
+        if (!description) {
+          description = $(child).text().trim();
+        }
+      } else {
+        canUnwrap = false;
+        break;
+      }
+    }
+
+    if (!canUnwrap || imageEls.length === 0) {
+      return;
+    }
+
+    const replacementHtml = imageEls
+      .map(imgEl => {
+        const $source = $(imgEl);
+        const $img = $('<img>');
+        const attribs = (imgEl as { attribs?: Record<string, string> }).attribs;
+        if (attribs) {
+          for (const [attrName, attrValue] of Object.entries(attribs)) {
+            const lower = attrName.toLowerCase();
+            if (lower !== 'href' && lower !== 'xlink:href') {
+              $img.attr(attrName, attrValue);
+            }
+          }
+        }
+        const src = (
+          $source.attr('href') ?? $source.attr('xlink:href')
+        )?.trim();
+        if (src) {
+          $img.attr('src', src);
+        }
+        if (description && !$img.attr('alt')) {
+          $img.attr('alt', description);
+        }
+        return $.html($img);
+      })
+      .join('');
+
+    $svg.replaceWith(replacementHtml);
+  });
+
   $('[style]').each((_, el) => {
     const inlineCss = $(el).attr('style');
     if (inlineCss) {
@@ -804,18 +1239,15 @@ export const rewriteInPlaceChapterHtml = ({
     const text = $(el).html()?.trim();
     if (text) {
       $(el).html(
-        rewriteCssUrls(
-          text,
-          chapterEntryPath,
-          imageUriByEntryPath,
-          true,
+        scopeEpubCss(
+          rewriteCssUrls(text, chapterEntryPath, imageUriByEntryPath, true),
         ).replace(/<\/style/gi, '<\\/style'),
       );
     }
   });
 
   const combinedStyles = [...cssBlocks, ...headStyles]
-    .map(css => css.trim().replace(/<\/style/gi, '<\\/style'))
+    .map(css => scopeEpubCss(css.trim()).replace(/<\/style/gi, '<\\/style'))
     .filter(Boolean);
 
   const styleBlock = combinedStyles.length

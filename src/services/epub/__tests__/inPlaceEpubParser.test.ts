@@ -1,6 +1,7 @@
 import {
   buildInPlaceChapterRef,
   extractChapterDependencies,
+  extractCoverImageFromDocument,
   extractCssDependencies,
   extractHtmlTitle,
   parseContainerXml,
@@ -11,6 +12,7 @@ import {
   resolveZipRelativePath,
   rewriteCssUrls,
   rewriteInPlaceChapterHtml,
+  scopeEpubCss,
   stripEpubExtension,
   toSafeFileUri,
 } from '../inPlaceEpubParser';
@@ -56,6 +58,7 @@ describe('inPlaceEpubParser', () => {
         <opf:metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
           <dc:title>Test Novel</dc:title>
           <dc:creator>Test Author</dc:creator>
+          <dc:contributor>Test Illustrator</dc:contributor>
           <dc:description>&lt;p&gt;A great story.&lt;/p&gt;</dc:description>
           <dc:subject>Fantasy</dc:subject>
           <dc:subject>Adventure</dc:subject>
@@ -77,6 +80,7 @@ describe('inPlaceEpubParser', () => {
     const opf = parseOpfXml(opfXml, 'OEBPS/content.opf');
     expect(opf.title).toBe('Test Novel');
     expect(opf.author).toBe('Test Author');
+    expect(opf.artist).toBe('Test Illustrator');
     expect(opf.summary).toBe('A great story.');
     expect(opf.genres).toBe('Fantasy, Adventure');
     expect(opf.coverPath).toBe('OEBPS/Images/cover.png');
@@ -145,8 +149,8 @@ describe('inPlaceEpubParser', () => {
     });
 
     expect(rewritten).toContain('<style data-epub-css="1">');
-    expect(rewritten).toContain('body { line-height: 1.6; }');
-    expect(rewritten).toContain('.inline { color: red; }');
+    expect(rewritten).toContain('#LNReader-chapter { line-height: 1.6; }');
+    expect(rewritten).toContain('#LNReader-chapter .inline { color: red; }');
     expect(rewritten).toContain('file:///tmp/cache/scene.jpg');
     expect(rewritten).toContain('file:///tmp/cache/diagram.png');
     expect(rewritten).not.toContain('<script');
@@ -178,7 +182,9 @@ describe('inPlaceEpubParser', () => {
 
     expect(rewritten).toContain('<p>Visible paragraph</p>');
     expect(rewritten).not.toContain('<script');
-    expect(rewritten).toContain('/* <\\/style> */ body { margin: 0; }');
+    expect(rewritten).toContain(
+      '/* <\\/style> */ #LNReader-chapter { margin: 0; }',
+    );
   });
 
   test('ignores non-image meta cover items and falls back to cover-image', () => {
@@ -254,9 +260,199 @@ describe('inPlaceEpubParser', () => {
     expect(rewritten).toContain('href="https://example.com"');
   });
 
+  test('unwraps image-only SVG wrappers to img while keeping multi-element SVGs', () => {
+    const html = `<html><body>
+      <svg viewBox="0 0 1200 1700" preserveAspectRatio="xMidYMid meet">
+        <image width="1200" height="1700" xlink:href="../images/cover.jpg"/>
+      </svg>
+      <svg viewBox="0 0 1200 1700" preserveAspectRatio="xMidYMid meet">
+        <desc>Illustrated scene</desc>
+        <image width="1200" height="1700" href="../images/scene.jpg"/>
+      </svg>
+      <svg viewBox="0 0 200 200">
+        <rect x="0" y="0" width="200" height="200" fill="none"/>
+        <image width="100" height="100" xlink:href="../images/badge.png"/>
+      </svg>
+    </body></html>`;
+
+    const rewritten = rewriteInPlaceChapterHtml({
+      rawHtml: html,
+      chapterEntryPath: 'OEBPS/Text/ch1.xhtml',
+      cssBlocks: [],
+      imageUriByEntryPath: {
+        'OEBPS/images/cover.jpg': 'file:///cache/cover.jpg',
+        'OEBPS/images/scene.jpg': 'file:///cache/scene.jpg',
+        'OEBPS/images/badge.png': 'file:///cache/badge.png',
+      },
+    });
+
+    expect(rewritten).toContain(
+      '<img width="1200" height="1700" src="file:///cache/cover.jpg">',
+    );
+    expect(rewritten).toContain(
+      '<img width="1200" height="1700" src="file:///cache/scene.jpg" alt="Illustrated scene">',
+    );
+    expect(rewritten).not.toContain('xlink:href="file:///cache/cover.jpg"');
+    expect(rewritten).toContain('<rect ');
+    expect(rewritten).toContain('file:///cache/badge.png');
+  });
+
   test('encodes file:// URIs safely for spaces, #, and ?', () => {
     expect(toSafeFileUri('/var/mobile/Book #1/cover?v=2.jpg')).toBe(
       'file:///var/mobile/Book%20%231/cover%3Fv=2.jpg',
     );
+  });
+
+  test('scopes metadata lookup, preserves linear="no" spine entries, and prefers exact cover-image or XHTML cover fallback', () => {
+    const xhtmlFallbackOpf = `<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+      <extra><dc:title>Wrong Title</dc:title><dc:contributor>Wrong Artist</dc:contributor></extra>
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:title>Real Title</dc:title>
+        <dc:contributor>Cover Artist</dc:contributor>
+        <meta name="cover" content="cover-page"/>
+      </metadata>
+      <manifest>
+        <item id="backcover" href="Images/backcover.jpg" media-type="image/jpeg"/>
+        <item id="cover-page" href="Text/cover.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="appendix" href="Text/appendix.xhtml" media-type="application/xhtml+xml"/>
+      </manifest>
+      <spine>
+        <itemref idref="cover-page" linear="no"/>
+        <itemref idref="ch1"/>
+        <itemref idref="appendix" linear="no"/>
+      </spine>
+    </package>`;
+
+    const parsedFallback = parseOpfXml(xhtmlFallbackOpf, 'OEBPS/content.opf');
+    expect(parsedFallback.title).toBe('Real Title');
+    expect(parsedFallback.artist).toBe('Cover Artist');
+    expect(parsedFallback.coverPath).toBeUndefined();
+    expect(parsedFallback.coverDocumentPath).toBe('OEBPS/Text/cover.xhtml');
+    expect(parsedFallback.spineItems.map(item => item.resolvedPath)).toEqual([
+      'OEBPS/Text/cover.xhtml',
+      'OEBPS/Text/ch1.xhtml',
+      'OEBPS/Text/appendix.xhtml',
+    ]);
+
+    const exactIdOpf = `<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+      <metadata/>
+      <manifest>
+        <item id="backcover" href="Images/backcover.jpg" media-type="image/jpeg"/>
+        <item id="cover-image" href="Images/actual.jpg" media-type="image/jpeg"/>
+      </manifest>
+      <spine/>
+    </package>`;
+    expect(parseOpfXml(exactIdOpf, 'OEBPS/content.opf').coverPath).toBe(
+      'OEBPS/Images/actual.jpg',
+    );
+
+    expect(
+      extractCoverImageFromDocument(
+        '<html><body><img src="../Images/front.jpg"/></body></html>',
+        'OEBPS/Text/cover.xhtml',
+      ),
+    ).toBe('OEBPS/Images/front.jpg');
+    expect(
+      extractCoverImageFromDocument(
+        '<html><body><svg><image xlink:href="../Images/svg-cover.png"/></svg></body></html>',
+        'OEBPS/Text/cover.xhtml',
+      ),
+    ).toBe('OEBPS/Images/svg-cover.png');
+    expect(
+      extractCoverImageFromDocument(
+        '<html><body><object data="../Images/obj-cover.svg" type="image/svg+xml"></object></body></html>',
+        'OEBPS/Text/cover.xhtml',
+      ),
+    ).toBe('OEBPS/Images/obj-cover.svg');
+  });
+
+  test('converts image <object> to <img>, unwraps fallback <img>, and removes unsafe <object>', () => {
+    const html = `<html><body>
+      <object data="../Images/diagram.svg" type="image/svg+xml" width="300" aria-label="Diagram"></object>
+      <object data="../Docs/form.pdf" type="application/pdf"><img src="../Images/fallback.png" alt="Preview"/></object>
+      <object data="evil.swf" type="application/x-shockwave-flash"></object>
+      <object data="javascript:alert(1)" type="image/png"></object>
+    </body></html>`;
+
+    expect(extractChapterDependencies(html, 'OEBPS/Text/ch1.xhtml')).toEqual({
+      cssPaths: [],
+      imagePaths: ['OEBPS/Images/fallback.png', 'OEBPS/Images/diagram.svg'],
+    });
+
+    const rewritten = rewriteInPlaceChapterHtml({
+      rawHtml: html,
+      chapterEntryPath: 'OEBPS/Text/ch1.xhtml',
+      cssBlocks: [],
+      imageUriByEntryPath: {
+        'OEBPS/Images/diagram.svg': 'file:///cache/assets/diagram.svg',
+        'OEBPS/Images/fallback.png': 'file:///cache/assets/fallback.png',
+      },
+    });
+
+    expect(rewritten).toContain(
+      '<img src="file:///cache/assets/diagram.svg" width="300" alt="Diagram">',
+    );
+    expect(rewritten).toContain(
+      '<img src="file:///cache/assets/fallback.png" alt="Preview">',
+    );
+    expect(rewritten).not.toContain('<object');
+    expect(rewritten).not.toContain('evil.swf');
+    expect(rewritten).not.toContain('javascript:');
+  });
+
+  test('scopes EPUB CSS rules to #LNReader-chapter while preserving @font-face, @keyframes, and @media', () => {
+    const css = `
+      @charset "UTF-8";
+      @font-face { font-family: "BookSerif"; src: url("font.woff2"); }
+      @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+      html, body { color: #222; }
+      html > body > p { text-indent: 1em; }
+      body.dark { background: #111; }
+      :root { --accent: red; }
+      .body-text, p[data-note="a, b"] { margin: 0; }
+      #LNReader-chapter h1 { font-size: 2em; }
+      @media (min-width: 600px) {
+        body { padding: 2em; }
+        p { line-height: 1.8; }
+      }
+    `;
+
+    const scoped = scopeEpubCss(css);
+    expect(scoped).toContain('@charset "UTF-8";');
+    expect(scoped).toContain(
+      '@font-face { font-family: "BookSerif"; src: url("font.woff2"); }',
+    );
+    expect(scoped).toContain(
+      '@keyframes fade { from { opacity: 0; } to { opacity: 1; } }',
+    );
+    expect(scoped).toContain('#LNReader-chapter { color: #222; }');
+    expect(scoped).toContain('#LNReader-chapter > p { text-indent: 1em; }');
+    expect(scoped).toContain('#LNReader-chapter.dark { background: #111; }');
+    expect(scoped).toContain('#LNReader-chapter { --accent: red; }');
+    expect(scoped).toContain(
+      '#LNReader-chapter .body-text, #LNReader-chapter p[data-note="a, b"] { margin: 0; }',
+    );
+    expect(scoped).toContain('#LNReader-chapter h1 { font-size: 2em; }');
+    expect(scoped).toContain('#LNReader-chapter { padding: 2em; }');
+    expect(scoped).toContain('#LNReader-chapter p { line-height: 1.8; }');
+    expect(scopeEpubCss(scoped)).toBe(scoped);
+  });
+
+  test('parseNavToc prefers toc nav and excludes landmarks/page-list in fallback', () => {
+    const navWithMultiple = `<html><body>
+      <nav epub:type="landmarks"><ol><li><a href="cover.xhtml">Cover</a></li></ol></nav>
+      <nav epub:type="page-list"><ol><li><a href="ch1.xhtml">1</a></li></ol></nav>
+      <nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter One</a></li></ol></nav>
+    </body></html>`;
+    expect(parseNavToc(navWithMultiple, 'OEBPS/nav.xhtml')).toEqual({
+      'OEBPS/ch1.xhtml': 'Chapter One',
+    });
+
+    const navOnlyLandmarks = `<html><body>
+      <nav epub:type="landmarks"><ol><li><a href="cover.xhtml">Cover</a></li></ol></nav>
+      <nav role="doc-pagelist"><ol><li><a href="ch1.xhtml">1</a></li></ol></nav>
+    </body></html>`;
+    expect(parseNavToc(navOnlyLandmarks, 'OEBPS/nav.xhtml')).toEqual({});
   });
 });

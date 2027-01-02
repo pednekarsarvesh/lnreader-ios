@@ -4,6 +4,7 @@ import { BackgroundTaskEnqueuer } from '@services/backgroundTasks';
 import { updateNovel } from '@services/updates/LibraryUpdateQueries';
 import { refreshInPlaceEpubNovel } from '@database/queries/NovelQueries';
 import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
+import { LOCAL_PLUGIN_ID } from '@plugins/pluginManager';
 import { getString } from '@i18n/translations';
 import { showToast } from '@utils/showToast';
 import { useLibraryActions } from '@components/Context/LibraryContext';
@@ -31,7 +32,7 @@ export const useNovelRefresh = ({
       return;
     }
 
-    if (novel.pluginId === 'local') {
+    if (novel.pluginId === LOCAL_PLUGIN_ID) {
       return;
     }
 

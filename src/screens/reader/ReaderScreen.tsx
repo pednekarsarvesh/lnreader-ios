@@ -280,16 +280,15 @@ export const ChapterContent = ({
             title: getString('common.retry'),
             onPress: refetch,
           },
-          {
-            iconName: 'earth',
-            title: 'WebView',
-            onPress: () =>
-              navigation.navigate('WebviewScreen', {
-                name: novel.name,
-                url: chapter.path,
-                pluginId: novel.pluginId,
-              }),
-          },
+          ...(!novel.isLocal
+            ? [
+                {
+                  iconName: 'earth' as const,
+                  title: 'WebView',
+                  onPress: openChapterInWebView,
+                },
+              ]
+            : []),
         ]}
       />
     );

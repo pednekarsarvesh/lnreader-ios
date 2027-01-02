@@ -1358,6 +1358,24 @@ window.addEventListener('load', () => {
   };
   let lastLinkTap = -Infinity;
   document.onclick = e => {
+    // Internal EPUB cross-chapter links (including noteref footnotes) have href
+    // stripped and carry data-epub-href instead; route them through the app.
+    const epubLink = e.target.closest('a[data-epub-href]');
+    const epubRef =
+      epubLink && epubLink.getAttribute
+        ? epubLink.getAttribute('data-epub-href')
+        : '';
+    if (epubRef) {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      if (Date.now() - lastLinkTap < 1000) return;
+      lastLinkTap = Date.now();
+      reader.post({
+        type: 'epub-link',
+        data: { ref: epubRef },
+      });
+      return;
+    }
     // A link opens its target (in the app for novel links), so the tap must not
     // also toggle the reader controls or turn the page.
     const link = e.target.closest('a[href]');

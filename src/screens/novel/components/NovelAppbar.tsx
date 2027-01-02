@@ -11,6 +11,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import ExportNovelAsEpubButton from './ExportNovelAsEpubButton';
 import { NovelInfo } from '@database/types';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
 import { MaterialDesignIconName } from '@type/icon';
 import { NOVEL_APPBAR_HEIGHT } from '../novelLayout';
@@ -189,7 +190,7 @@ const NovelAppbar = ({
   const extraMenuItems = useMemo(() => {
     const items = [];
 
-    if (!isLocal) {
+    if (!isLocal || novel?.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
       items.push({
         label: getString('webview.refresh'),
         onPress: refreshNovel,
@@ -223,6 +224,7 @@ const NovelAppbar = ({
     editCategories,
     isLocal,
     novel?.inLibrary,
+    novel?.pluginId,
     refreshNovel,
     setCustomNovelCover,
     shareNovel,

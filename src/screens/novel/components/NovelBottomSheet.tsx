@@ -56,6 +56,7 @@ const ChaptersSettingsSheet = ({
     setExcludedScanlators,
   } = useNovelSettings();
 
+  const novel = useNovelValue('novel');
   const rawScanlators = useNovelValue('scanlators');
   const scanlators = useMemo(
     () => [...(rawScanlators ?? [])].sort((a, b) => a.localeCompare(b)),
@@ -89,14 +90,16 @@ const ChaptersSettingsSheet = ({
   const renderFilters = useCallback(
     () => (
       <ScrollView ref={filtersScrollRef} style={styles.flex}>
-        <Checkbox
-          theme={theme}
-          label={getString('novelScreen.bottomSheet.filters.downloaded')}
-          status={getChapterFilterState('downloaded')}
-          onPress={() => {
-            cycleChapterFilter('downloaded');
-          }}
-        />
+        {!novel?.isLocal ? (
+          <Checkbox
+            theme={theme}
+            label={getString('novelScreen.bottomSheet.filters.downloaded')}
+            status={getChapterFilterState('downloaded')}
+            onPress={() => {
+              cycleChapterFilter('downloaded');
+            }}
+          />
+        ) : null}
         <Checkbox
           theme={theme}
           label={getString('novelScreen.bottomSheet.filters.unread')}
@@ -153,6 +156,7 @@ const ChaptersSettingsSheet = ({
     [
       cycleChapterFilter,
       getChapterFilterState,
+      novel?.isLocal,
       readStatus,
       setChapterFilterValue,
       theme,

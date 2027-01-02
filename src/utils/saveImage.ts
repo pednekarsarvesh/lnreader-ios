@@ -224,10 +224,14 @@ const saveImageOnIos = async ({
       cleanupPaths.push(sharePath);
       await NativeFile.copyFile(downloadPath, sharePath);
     } else {
-      const extension = await detectFileExtension(uri, extensionFromUri(uri));
+      const localUri = uri.split(/[?#]/)[0];
+      const extension = await detectFileExtension(
+        localUri,
+        extensionFromUri(localUri),
+      );
       sharePath = `${tempDir}/${safeBase}.${extension}`;
       cleanupPaths.push(sharePath);
-      await NativeFile.copyFile(uri, sharePath);
+      await NativeFile.copyFile(localUri, sharePath);
     }
 
     const result = await Share.share({ url: toFileUri(sharePath) });

@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from 'react';
-import { Share } from 'react-native';
+import { Platform, Share } from 'react-native';
 import isNumber from 'lodash-es/isNumber';
 
 import {
@@ -10,6 +10,10 @@ import {
 } from '@database/queries/ChapterQueries';
 import { ChapterInfo, NovelInfo } from '@database/types';
 import { useDownload } from '@hooks/persisted';
+import NativeFile from '@modules/native-file';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
+import { toSafeFileUri } from '@services/epub/inPlaceEpubParser';
+import { resolveInPlaceEpubPath } from '@services/epub/inPlaceReader';
 import { resolveUrl } from '@services/plugin/fetch';
 import { getErrorMessage } from '@utils/error';
 import { showToast } from '@utils/showToast';
@@ -99,11 +103,31 @@ export const useNovelScreenActions = ({
   }, [deleteChapters, novel]);
 
   const shareNovel = useCallback(() => {
-    if (novel) {
-      void Share.share({
-        message: resolveUrl(novel.pluginId, novel.path, true),
-      });
+    if (!novel) {
+      return;
     }
+    if (novel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
+      void (async () => {
+        try {
+          const resolvedPath = await resolveInPlaceEpubPath(novel.path);
+          const fileUri = toSafeFileUri(resolvedPath);
+          if (Platform.OS === 'ios') {
+            if (!(await NativeFile.exists(resolvedPath))) {
+              throw new Error('EPUB file not found');
+            }
+            await Share.share({ url: fileUri });
+          } else {
+            await Share.share({ message: fileUri, title: novel.name });
+          }
+        } catch (error) {
+          showToast(getErrorMessage(error));
+        }
+      })();
+      return;
+    }
+    void Share.share({
+      message: resolveUrl(novel.pluginId, novel.path, true),
+    });
   }, [novel]);
 
   const selectionActions = useMemo(() => {

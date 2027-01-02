@@ -507,6 +507,28 @@ export const getInPlaceNovelCanonicalPaths = async (
   return paths;
 };
 
+const persistInPlaceCover = async (
+  novelId: number,
+  cover: string,
+  options?: { cacheBust?: boolean },
+): Promise<string | null> => {
+  const cleanCover = cover.split(/[?#]/, 1)[0];
+  if (!cleanCover || /^https?:/i.test(cleanCover)) {
+    return null;
+  }
+  const novelDir =
+    NOVEL_STORAGE + '/' + LOCAL_FOLDER_EPUB_PLUGIN_ID + '/' + novelId;
+  const novelCoverPath = novelDir + '/cover.png';
+  const baseCoverUri = toSafeFileUri(novelCoverPath);
+  try {
+    await NativeFile.mkdir(novelDir);
+    await NativeFile.copyFile(decodeFileUriPath(cleanCover), novelCoverPath);
+    return options?.cacheBust ? `${baseCoverUri}?${Date.now()}` : baseCoverUri;
+  } catch {
+    return null;
+  }
+};
+
 export const addInPlaceNovelToLibrary = async (
   novel: SourceNovel,
   categoryId?: number,
@@ -531,10 +553,25 @@ export const addInPlaceNovelToLibrary = async (
       return { id: existing.id, alreadyExists: true };
     }
 
+    const storageDirUri = toSafeFileUri(
+      `${NOVEL_STORAGE}/${LOCAL_FOLDER_EPUB_PLUGIN_ID}/${existing.id}/`,
+    );
+    const shouldPersistCover =
+      Boolean(novel.cover) &&
+      (!existing.cover || !existing.cover.startsWith(storageDirUri));
+    const persistedCover =
+      shouldPersistCover && novel.cover
+        ? await persistInPlaceCover(existing.id, novel.cover)
+        : null;
+
     await dbManager.write(async tx => {
       await tx
         .update(novelSchema)
-        .set({ inLibrary: true, isLocal: true })
+        .set({
+          inLibrary: true,
+          isLocal: true,
+          ...(persistedCover ? { cover: persistedCover } : {}),
+        })
         .where(eq(novelSchema.id, existing.id))
         .run();
 
@@ -543,6 +580,19 @@ export const addInPlaceNovelToLibrary = async (
         await tx
           .insert(novelCategorySchema)
           .values({ novelId: existing.id, categoryId: category.id })
+          .onConflictDoNothing()
+          .run();
+      }
+
+      if (
+        shouldForceLocalCategory(LOCAL_FOLDER_EPUB_PLUGIN_ID, targetCategoryIds)
+      ) {
+        await tx
+          .insert(novelCategorySchema)
+          .values({
+            novelId: existing.id,
+            categoryId: BUILT_IN_CATEGORY_IDS.local,
+          })
           .onConflictDoNothing()
           .run();
       }
@@ -563,10 +613,26 @@ export const addInPlaceNovelToLibrary = async (
     throw new Error(`Failed to add in-place EPUB to library: ${novel.path}`);
   }
 
+  const storageDirUri = toSafeFileUri(
+    `${NOVEL_STORAGE}/${LOCAL_FOLDER_EPUB_PLUGIN_ID}/${novelId}/`,
+  );
+  const insertedNovel = getNovelById(novelId);
+  const needsCoverPersist =
+    Boolean(novel.cover) &&
+    (!insertedNovel?.cover || !insertedNovel.cover.startsWith(storageDirUri));
+  const persistedCover =
+    needsCoverPersist && novel.cover
+      ? await persistInPlaceCover(novelId, novel.cover)
+      : null;
+
   await dbManager.write(async tx => {
     await tx
       .update(novelSchema)
-      .set({ inLibrary: true, isLocal: true })
+      .set({
+        inLibrary: true,
+        isLocal: true,
+        ...(persistedCover ? { cover: persistedCover } : {}),
+      })
       .where(eq(novelSchema.id, novelId))
       .run();
 
@@ -575,6 +641,19 @@ export const addInPlaceNovelToLibrary = async (
       await tx
         .insert(novelCategorySchema)
         .values({ novelId, categoryId: category.id })
+        .onConflictDoNothing()
+        .run();
+    }
+
+    if (
+      shouldForceLocalCategory(LOCAL_FOLDER_EPUB_PLUGIN_ID, targetCategoryIds)
+    ) {
+      await tx
+        .insert(novelCategorySchema)
+        .values({
+          novelId,
+          categoryId: BUILT_IN_CATEGORY_IDS.local,
+        })
         .onConflictDoNothing()
         .run();
     }
@@ -592,15 +671,25 @@ export const refreshInPlaceEpubNovel = async (
   const existing = getNovelById(novelId);
   let nextCover = existing?.cover ?? sourceNovel.cover ?? null;
 
-  if (sourceNovel.cover) {
-    const novelDir = NOVEL_STORAGE + '/' + pluginId + '/' + novelId;
+  const novelDir = NOVEL_STORAGE + '/' + pluginId + '/' + novelId;
+  const novelCoverPath = novelDir + '/cover.png';
+  const defaultCoverUri = toSafeFileUri(novelCoverPath);
+  const existingCoverBase = existing?.cover?.split(/[?#]/, 1)[0];
+  const hasCustomCover = Boolean(
+    existingCoverBase &&
+    existingCoverBase !== defaultCoverUri &&
+    existingCoverBase !== novelCoverPath &&
+    !existingCoverBase.includes('/in-place-epub/covers/'),
+  );
+
+  if (!hasCustomCover && sourceNovel.cover) {
     await NativeFile.mkdir(novelDir);
-    const novelCoverPath = novelDir + '/cover.png';
-    const novelCoverUri = `${toSafeFileUri(novelCoverPath)}?${Date.now()}`;
+    const novelCoverUri = `${defaultCoverUri}?${Date.now()}`;
     try {
-      if (sourceNovel.cover.startsWith('file://')) {
+      const cleanCover = sourceNovel.cover.split(/[?#]/, 1)[0];
+      if (!/^https?:/i.test(cleanCover)) {
         await NativeFile.copyFile(
-          decodeFileUriPath(sourceNovel.cover),
+          decodeFileUriPath(cleanCover),
           novelCoverPath,
         );
         nextCover = novelCoverUri;
@@ -629,6 +718,24 @@ export const refreshInPlaceEpubNovel = async (
 
   if (sourceNovel.chapters?.length) {
     await insertChapters(novelId, sourceNovel.chapters);
+    const validPaths = new Set(sourceNovel.chapters.map(ch => ch.path));
+    await dbManager.write(async tx => {
+      const storedChapters = await tx
+        .select({ id: chapterSchema.id, path: chapterSchema.path })
+        .from(chapterSchema)
+        .where(eq(chapterSchema.novelId, novelId))
+        .all();
+      const removedIds = storedChapters
+        .filter(ch => !validPaths.has(ch.path))
+        .map(ch => ch.id);
+      for (let i = 0; i < removedIds.length; i += 500) {
+        const chunk = removedIds.slice(i, i + 500);
+        await tx
+          .delete(chapterSchema)
+          .where(inArray(chapterSchema.id, chunk))
+          .run();
+      }
+    });
   }
 };
 

@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Portal } from 'react-native-paper';
-import { StatusBar } from 'react-native';
+import { Platform, Share, StatusBar } from 'react-native';
 
 import { type EpubExportChapter } from '@modules/nitro-epub';
 import NativeFile from '@modules/native-file';
@@ -12,7 +12,10 @@ import { showToast } from '@utils/showToast';
 import { NOVEL_STORAGE } from '@utils/Storages';
 import { getString } from '@i18n/translations';
 import { getNovelDownloadedChapters } from '@database/queries/ChapterQueries';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { backgroundTasks } from '@services/backgroundTasks';
+import { toSafeFileUri } from '@services/epub/inPlaceEpubParser';
+import { resolveInPlaceEpubPath } from '@services/epub/inPlaceReader';
 
 import ExportEpubModal, { EpubExportOptions } from './ExportEpubModal';
 
@@ -179,9 +182,56 @@ const ExportNovelAsEpubButton: React.FC<ExportNovelAsEpubButtonProps> = ({
     }
   };
 
+  const exportInPlaceEpub = async () => {
+    if (!novel) {
+      showToast(getString('novelScreen.epub.noNovelSelected'));
+      return;
+    }
+
+    try {
+      const resolvedPath = await resolveInPlaceEpubPath(novel.path);
+      if (!(await NativeFile.exists(resolvedPath))) {
+        throw new Error('Source EPUB file not found');
+      }
+
+      if (Platform.OS === 'ios') {
+        await Share.share({ url: toSafeFileUri(resolvedPath) });
+        return;
+      }
+
+      const selectedFolder = await NativeFile.pickDirectory();
+      const sanitizedBase =
+        novel.name.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'novel';
+      const fileName = sanitizedBase.toLowerCase().endsWith('.epub')
+        ? sanitizedBase
+        : `${sanitizedBase}.epub`;
+      await NativeFile.copyFileToDirectory(
+        resolvedPath,
+        selectedFolder.uri,
+        fileName,
+        'application/epub+zip',
+        true,
+      );
+    } catch (error) {
+      showToast(
+        getString('novelScreen.epub.exportFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+  };
+
+  const handlePress = () => {
+    if (novel?.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID) {
+      void exportInPlaceEpub();
+      return;
+    }
+    showModal();
+  };
+
   return (
     <>
-      {renderIcon(showModal)}
+      {renderIcon(handlePress)}
       <Portal>
         {isModalVisible ? (
           <ExportEpubModal

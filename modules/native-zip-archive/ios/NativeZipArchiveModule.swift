@@ -201,6 +201,75 @@ public class NativeZipArchiveModule: Module {
     return outputURL
   }
 
+  private static let encodingDeclarationPatterns: [NSRegularExpression] = [
+    #"^\s*<\?xml\b[^?>]*\bencoding\s*=\s*["']([^"']+)["']"#,
+    #"<meta\b[^>]*\bcharset\s*=\s*["']?([A-Za-z0-9._-]+)["']?"#,
+    #"^\s*@charset\s+["']([^"']+)["']"#,
+  ].compactMap { pattern in
+    try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+  }
+
+  private func stringEncoding(fromIANACharSet charsetName: String) -> String.Encoding? {
+    let trimmed = charsetName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let cfEncoding = CFStringConvertIANACharSetNameToEncoding(trimmed as CFString)
+    guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
+    let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+    guard nsEncoding != UInt(kCFStringEncodingInvalidId) else { return nil }
+    return String.Encoding(rawValue: nsEncoding)
+  }
+
+  private func decodeTextData(_ data: Data) -> String {
+    guard !data.isEmpty else { return "" }
+
+    let prefix = Array(data.prefix(4))
+    if prefix.count >= 4 {
+      if prefix[0] == 0xFF && prefix[1] == 0xFE && prefix[2] == 0x00 && prefix[3] == 0x00 {
+        if let decoded = String(data: data.dropFirst(4), encoding: .utf32LittleEndian) {
+          return decoded
+        }
+      }
+      if prefix[0] == 0x00 && prefix[1] == 0x00 && prefix[2] == 0xFE && prefix[3] == 0xFF {
+        if let decoded = String(data: data.dropFirst(4), encoding: .utf32BigEndian) {
+          return decoded
+        }
+      }
+    }
+    if prefix.count >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF {
+      return String(decoding: data.dropFirst(3), as: UTF8.self)
+    }
+    if prefix.count >= 2 {
+      if prefix[0] == 0xFF && prefix[1] == 0xFE {
+        if let decoded = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+          return decoded
+        }
+      }
+      if prefix[0] == 0xFE && prefix[1] == 0xFF {
+        if let decoded = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+          return decoded
+        }
+      }
+    }
+
+    if let header = String(data: data.prefix(1024), encoding: .isoLatin1) {
+      let range = NSRange(header.startIndex..., in: header)
+      for regex in Self.encodingDeclarationPatterns {
+        guard let match = regex.firstMatch(in: header, options: [], range: range),
+              match.numberOfRanges > 1,
+              let charsetRange = Range(match.range(at: 1), in: header) else {
+          continue
+        }
+        let charset = String(header[charsetRange])
+        if let encoding = stringEncoding(fromIANACharSet: charset),
+           let decoded = String(data: data, encoding: encoding) {
+          return decoded
+        }
+      }
+    }
+
+    return String(decoding: data, as: UTF8.self)
+  }
+
   private func readEntryData(archive: Archive, entry: Entry, maxBytes: Int) throws -> Data {
     if entry.uncompressedSize > UInt64(maxBytes) {
       throw EntryTooLargeError()
@@ -354,7 +423,7 @@ public class NativeZipArchiveModule: Module {
             return
           }
           let data = try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxEntryBytes)
-          promise.resolve(String(decoding: data, as: UTF8.self))
+          promise.resolve(self.decodeTextData(data))
         } catch is EntryTooLargeError {
           promise.reject("ENTRY_TOO_LARGE", "Entry is too large")
         } catch {
@@ -458,7 +527,7 @@ public class NativeZipArchiveModule: Module {
           let data = try indexed.withLockedArchive { archive in
             try self.readEntryData(archive: archive, entry: entry, maxBytes: Self.maxArchiveFileBytes)
           }
-          promise.resolve(String(decoding: data, as: UTF8.self))
+          promise.resolve(self.decodeTextData(data))
         } catch is EntryTooLargeError {
           promise.reject("READ_ARCHIVE_FAILED", "Entry is too large")
         } catch {

@@ -2,6 +2,7 @@ import * as React from 'react';
 import NovelInfoHeader from './Info/NovelInfoHeader';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { ChapterInfo, NovelInfo } from '@database/types';
+import { LOCAL_FOLDER_EPUB_PLUGIN_ID } from '@plugins/constants';
 import { useAppSettings, useDownload, useTheme } from '@hooks/persisted';
 import { getString } from '@i18n/translations';
 import { useWindowDimensions, View } from 'react-native';
@@ -55,6 +56,7 @@ type NovelScreenListProps = {
     path: string;
     pluginId: string;
     cover?: string | null;
+    isLocal?: boolean | null;
   };
   deleteDownloadSnackbar?: UseBooleanReturnType;
   onRefresh: () => void;
@@ -101,9 +103,11 @@ const NovelScreenList = ({
 
   const routeNovel: Omit<NovelInfo, 'id'> & { id: 'NO_ID' } = {
     inLibrary: false,
-    isLocal: false,
     totalPages: 0,
     ...routeBaseNovel,
+    isLocal:
+      routeBaseNovel.isLocal ??
+      routeBaseNovel.pluginId === LOCAL_FOLDER_EPUB_PLUGIN_ID,
     id: 'NO_ID',
   };
   const novel = fetchedNovel ?? routeNovel;

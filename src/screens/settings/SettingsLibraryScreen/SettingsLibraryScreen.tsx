@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { ScrollView, StyleSheet } from 'react-native';
 
 import { Appbar, List, SafeAreaView } from '@components';
+import { BUILT_IN_CATEGORY_IDS } from '@database/constants';
 import { useBoolean } from '@hooks';
 import {
   useAppSettings,
@@ -110,10 +111,10 @@ const SettingsLibraryScreen = ({ navigation }: LibrarySettingsScreenProps) => {
     category => category.id === defaultCategoryId,
   );
   const selectableCategories = categories.filter(
-    category => category.id === 1 || category.id > 2,
+    category => category.id === 1 || category.id > BUILT_IN_CATEGORY_IDS.local,
   );
   const globalUpdateCategories = categories.filter(
-    category => category.id !== 2,
+    category => category.id !== BUILT_IN_CATEGORY_IDS.local,
   );
   const [draftIncludedCategoryIds, setDraftIncludedCategoryIds] = useState<
     number[]

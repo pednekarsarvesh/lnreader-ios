@@ -51,6 +51,11 @@ import { useTtsSession } from '../hooks/useTtsSession';
 import useNovelLinkNavigation from '../hooks/useNovelLinkNavigation';
 import type { TtsSettings } from '@modules/nitro-tts';
 import { ChapterInfo } from '@database/types';
+import { getAllNovelChapters } from '@database/queries/ChapterQueries';
+import {
+  normalizeZipPath,
+  parseInPlaceChapterRef,
+} from '@services/epub/inPlaceEpubParser';
 import { Dialog } from '@components/Dialog';
 import { TextInput } from 'react-native-paper';
 import useCustomCode from './Hooks/useCustomCode';
@@ -113,6 +118,21 @@ const safeDecodeUri = (value: string): string => {
     return value;
   }
 };
+
+const normalizeIosPrivateVar = (value: string): string =>
+  value.replace(/^\/private\/var\//, '/var/');
+
+const buildScrollToFragmentScript = (fragment: string): string => `
+  (function() {
+    var id = ${JSON.stringify(fragment)};
+    requestAnimationFrame(function() {
+      var target = document.getElementById(id) || document.getElementsByName(id)[0];
+      if (target && target.scrollIntoView) {
+        target.scrollIntoView({ behavior: 'auto', block: 'start' });
+      }
+    });
+  })();
+`;
 
 const onLogMessage = (
   payload: { nativeEvent: { data: string } },
@@ -246,6 +266,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     documentChapter,
     chapterText: html,
     navigateChapter,
+    getChapter,
     saveProgress,
     activateChapter,
     loadChapterAfter,
@@ -285,6 +306,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
   const ttsTransitionGenerationRef = useRef(0);
   const mountedRef = useRef(true);
   const activeChapterIdRef = useRef(chapter.id);
+  const pendingEpubFragmentRef = useRef<string | null>(null);
   const adjacentChapterScriptRef = useRef(buildAdjacentChapterScript());
   const {
     command: runTtsCommand,
@@ -785,6 +807,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
               : ''
           }">
             <head>
+              <meta charset="utf-8">
               <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
               ${getReaderCssTags(assetsUriPrefix)}
               <style>
@@ -908,6 +931,8 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
    */
   const afterChapterShown = () => {
     const searchText = searchTextRef.current.trim();
+    const pendingFragment = pendingEpubFragmentRef.current;
+    pendingEpubFragmentRef.current = null;
     webViewRef.current?.injectJavaScript(`
       if (window.reader?.batteryLevel) {
         window.reader.batteryLevel.val = ${lastKnownBatteryLevel};
@@ -925,6 +950,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
           ? `window.readerSearch?.search(${JSON.stringify(searchText)});`
           : ''
       }
+      ${pendingFragment ? buildScrollToFragmentScript(pendingFragment) : ''}
       true;
     `);
 
@@ -1065,6 +1091,64 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
     }
   };
 
+  const handleEpubLink = async (data: unknown) => {
+    const rawRef =
+      data && typeof data === 'object'
+        ? (data as { ref?: unknown }).ref
+        : undefined;
+    if (typeof rawRef !== 'string' || !rawRef.trim()) {
+      return;
+    }
+    const trimmed = rawRef.trim();
+    const hashIndex = trimmed.indexOf('#');
+    const rawEntry = hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed;
+    const rawFragment = hashIndex >= 0 ? trimmed.slice(hashIndex + 1) : '';
+    const parsedRef = parseInPlaceChapterRef(rawEntry);
+    const targetEntry = parsedRef
+      ? parsedRef.entryPath
+      : normalizeZipPath(safeDecodeUri(rawEntry));
+    const targetFragment = rawFragment ? safeDecodeUri(rawFragment) : '';
+
+    if (!targetEntry) {
+      showToast('Chapter not found');
+      return;
+    }
+
+    try {
+      const chapters = await getAllNovelChapters(novel.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      const match = chapters.find(ch => {
+        if (!ch.path.startsWith('in-place://')) {
+          return false;
+        }
+        return parseInPlaceChapterRef(ch.path)?.entryPath === targetEntry;
+      });
+      if (!match) {
+        showToast('Chapter not found');
+        return;
+      }
+      if (match.id === chapter.id) {
+        if (targetFragment) {
+          webViewRef.current?.injectJavaScript(
+            `${buildScrollToFragmentScript(targetFragment)} true;`,
+          );
+        }
+        return;
+      }
+      cancelTtsTransition();
+      pendingEpubFragmentRef.current = targetFragment || null;
+      const loaded = await getChapter(match);
+      if (!loaded) {
+        pendingEpubFragmentRef.current = null;
+      }
+    } catch {
+      pendingEpubFragmentRef.current = null;
+      showToast('Chapter not found');
+    }
+  };
+
   const saveChapterImage = async (src: unknown) => {
     if (typeof src !== 'string' || !src) {
       return;
@@ -1082,9 +1166,15 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
         NativeFile.DocumentDirectoryPath ||
         NativeFile.ExternalDirectoryPath;
       const inPlaceCacheDir = cacheBase ? `${cacheBase}/in-place-epub` : '';
+      const normalizedPath = normalizeIosPrivateVar(path);
+      const normalizedNovelStorage = normalizeIosPrivateVar(NOVEL_STORAGE);
+      const normalizedInPlaceCacheDir = inPlaceCacheDir
+        ? normalizeIosPrivateVar(inPlaceCacheDir)
+        : '';
       const isAllowedPath =
-        path.startsWith(`${NOVEL_STORAGE}/`) ||
-        (inPlaceCacheDir && path.startsWith(`${inPlaceCacheDir}/`));
+        normalizedPath.startsWith(`${normalizedNovelStorage}/`) ||
+        (normalizedInPlaceCacheDir &&
+          normalizedPath.startsWith(`${normalizedInPlaceCacheDir}/`));
       if (!isAllowedPath || path.split(/[\\/]/).includes('..')) {
         showToast(getString('readerScreen.imageNotSaved'));
         return;
@@ -1155,6 +1245,9 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
             switch (event.type) {
               case 'link':
                 linkHandlers().handlePage(event.data);
+                break;
+              case 'epub-link':
+                void handleEpubLink(event.data);
                 break;
               case 'tts-queue': {
                 cancelTtsTransition();
@@ -1234,6 +1327,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
                 refetch();
                 break;
               case 'next':
+                pendingEpubFragmentRef.current = null;
                 cancelTtsTransition();
                 nextChapterScreenVisible.current = true;
                 if (event.autoStartTTS) {
@@ -1242,6 +1336,7 @@ const WebViewReader: React.FC<WebViewReaderProps> = ({
                 navigateChapter('NEXT');
                 break;
               case 'prev':
+                pendingEpubFragmentRef.current = null;
                 cancelTtsTransition();
                 if (event.autoStartTTS) {
                   autoStartTTSRef.current = true;
